@@ -163,6 +163,9 @@ const ASSETS = [
     { url: '/assets/js/linksbjt.js', sources: [l('js/linksbjt.js')] },
     { url: '/assets/js/linksbw.js', sources: [l('js/linksbw.js')] },
     { url: '/assets/js/linksru.js', sources: [l('js/linksru.js')] },
+    // the reader's external links as one table since dg-node 2026-11-28 (scripts/build-ext-links.js); the four above stay
+    // for the search results' column and as megareader.js's fallback
+    { url: '/assets/js/ext-links.js', sources: [f('public/overrides/js/ext-links.js')] },
     { url: '/reader/common.js', sources: [f('reader/common.js')] },
     { url: '/reader/megareader.js', sources: [f('reader/megareader.js')] },
 

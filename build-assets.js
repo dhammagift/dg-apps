@@ -181,6 +181,8 @@ const ASSETS = [
 
     // ---- static config JSON/HTML (category B — server just serves these as files, no logic) ----
     { url: '/reader/translator-priority.json', sources: [f('configs/reader/translator-priority.json')] },
+    // other numberings of the texts (BJT, PTS, Mv/Cv) -> our ids: dg-text-router.js loads it when a number is not ours (dg-node 2026-11-29)
+    { url: '/reader/refs.json', sources: [f('configs/reader/refs.json')] },
     { url: '/reader/lang_ru.json', sources: [f('configs/reader/lang_ru.json')] },
     { url: '/reader/lang_en.json', sources: [f('configs/reader/lang_en.json')] },
     // Thai interface (the menu's "DG (th)", /?lang=th): without these the app fell back to English and

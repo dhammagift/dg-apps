@@ -318,6 +318,7 @@
 
   var checking = null;   // the round under way: a person's check joins it (it answered 'busy' at once - the icon stopped, "Checking…" stayed)
   var staged = false;   // a round is kept apart for the next start (Dhamma.Gift): no second round in this run
+  var ready = false;    // this run stored an update the page does not run yet (applied on a return after a long break)
   function stamp() { try { localStorage.setItem('dgSiteCheckedAt', String(Date.now())); } catch (e) { /* checked again next time */ } }
   // force: a person asked (the version row in the menu) - no waiting for SITE_CHECK_EVERY. Resolves {state: 'offline' | 'busy' | 'failed' | 'new' | 'current'}.
   function updateSite(force) {
@@ -469,6 +470,7 @@
         if (!failed) stamp();
         console.log('[dg-site] the site is at ' + String(site.commit || '').slice(0, 8) + ': ' + fetched + ' files fetched, ' + (failed ? 'nothing applied' : written.length + ' stored'));
         if (failed) res.state = 'failed'; else if (shown) res.state = 'new';
+        if (!failed && written.length) ready = true;
         // A file the bundle never had (the page names it, the snapshot did not carry it: the manifest, the icons) is saved quietly; the
         // bar is for files that CHANGED since the bundle - a first check used to announce an update on every fresh install.
         if (shown && !failed && !SITE_CONFIG.silent) afterConsent(showUpdateBar);
@@ -483,5 +485,16 @@
   window.__dgCheckSiteUpdate = function () { return updateSite(true); };
 
   // Back in the app after a while: the same check, which the time stamp keeps to once in six hours.
+  // An update stored in this run waited for the next start or the bar's button; Android keeps the app alive for days, so the
+  // page went on with the old code until the owner cleared the app's cache (which ends the run: owner 2026-11-27, Trello
+  // «Обновление кода… не доезжает»). Back after a long break the person has left what they were doing anyway: the update
+  // takes over then, the page reloading at the same address.
+  var AWAY_APPLY = 30 * 60 * 1000, hiddenAt = 0;
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'hidden') { hiddenAt = Date.now(); return; }
+    var away = hiddenAt && Date.now() - hiddenAt >= AWAY_APPLY;
+    hiddenAt = 0;
+    if (ready && away && !document.getElementById('dgConsent')) { ready = false; applyUpdate(); }
+  });
   if (!SITE_CONFIG.manual) document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'visible') updateSite(); });
 

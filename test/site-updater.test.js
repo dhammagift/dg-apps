@@ -24,14 +24,15 @@ function page({ ls = {}, ss = {}, plugin, fetchFn, config = {}, readyState = 'co
         location: { hostname: '127.0.0.1' }, __dgSiteKey: PUB };   // the updater's test hook: this file's key in place of the site's
     const localStorage = { setItem: (k, v) => { ls[k] = String(v); }, removeItem: (k) => { delete ls[k]; }, getItem: (k) => (k in ls ? ls[k] : null) };
     const sessionStorage = { setItem: (k, v) => { ss[k] = String(v); }, removeItem: (k) => { delete ss[k]; }, getItem: (k) => (k in ss ? ss[k] : null) };
-    const document = { readyState, visibilityState: 'visible', addEventListener: (t, f) => { (docListeners[t] = docListeners[t] || []).push(f); } };
+    const document = { readyState, visibilityState: 'visible', getElementById: () => null, addEventListener: (t, f) => { (docListeners[t] = docListeners[t] || []).push(f); } };
     const body = new Function('Cap', 'store', 'SITE_CONFIG', 'window', 'document', 'navigator', 'fetch', 'localStorage', 'sessionStorage', 'crypto',
         'TextDecoder', 'TextEncoder', 'btoa', 'atob', 'console', 'setTimeout', code + '\nreturn updateSite;');
     const update = body({ Plugins: { DgSite: plugin } }, (k) => localStorage.getItem(k),
         Object.assign({ site: ORIGIN, urlFor: (p) => p, silent: true }, config), win, document, { onLine: true }, fetchFn,
         localStorage, sessionStorage, nodeCrypto.webcrypto, TextDecoder, TextEncoder, (s) => Buffer.from(s, 'binary').toString('base64'),
         (s) => Buffer.from(s, 'base64').toString('binary'), { log() {} }, (f, ms) => { timers.push(f); return timers.length; });
-    return { update, ls, ss, timers, hide: () => { document.visibilityState = 'hidden'; (docListeners.visibilitychange || []).forEach((f) => f()); } };
+    return { update, ls, ss, timers, hide: () => { document.visibilityState = 'hidden'; (docListeners.visibilitychange || []).forEach((f) => f()); },
+        show: () => { document.visibilityState = 'visible'; (docListeners.visibilitychange || []).forEach((f) => f()); } };
 }
 
 function dgPlugin(log, { failPut = 0 } = {}) {
@@ -63,7 +64,7 @@ async function check({ siteFiles, list, env, bundleCommit = 'b0', bundleTime = 1
     };
     const pg = page({ ls, plugin: plugin ? plugin(log) : dgPlugin(log), fetchFn, config: { manual, gate: async () => gateOpen, pages } });
     const [res, res2] = await Promise.all([pg.update(force), twice ? pg.update(true) : null]);
-    return { res, res2, log, ls: pg.ls };
+    return { res, res2, log, ls: pg.ls, pg };
 }
 
 (async () => {
@@ -195,6 +196,23 @@ async function check({ siteFiles, list, env, bundleCommit = 'b0', bundleTime = 1
         assert.ok(r.log.includes('put /index.html') && r.log.includes('put /assets/js/home-bundle.js'), 'page and bundle together: ' + r.log);
         r = await check({ siteFiles: files, pages: [pages[0], { ...pages[1], make: () => { throw new Error('no'); } }] });
         assert.ok(!r.log.includes('put /index.html') && !r.log.includes('put /assets/js/home-bundle.js') && r.log.includes('put /read/js/voice.js'), 'neither without the other: ' + r.log);
+    }
+    // A stored update takes over on a return after a long break (the app lives for days; owner 2026-11-27), not after a short one
+    {
+        const now = Date.now;
+        try {
+            for (const [mins, applied] of [[5, false], [31, true]]) {
+                let t = 1e12; Date.now = () => t;
+                r = await check({});
+                r.pg.hide(); t += mins * 60000; r.pg.show();
+                await new Promise((res) => setImmediate(res));
+                assert.strictEqual(r.log.includes('apply'), applied, 'back after ' + mins + ' min: ' + (applied ? 'applied' : 'waits') + ' ' + r.log);
+            }
+            r = await check({ failPath: '/read/js/voice.js' });
+            let t = 1e12; Date.now = () => t; r.pg.hide(); t += 60 * 60000; r.pg.show();
+            await new Promise((res) => setImmediate(res));
+            assert.ok(!r.log.includes('apply'), 'nothing stored: nothing to apply');
+        } finally { Date.now = now; }
     }
     console.log('site-updater: all checks passed');
 })().catch((e) => { console.error(e); process.exit(1); });

@@ -63,19 +63,20 @@ def play_tracks(pkgs):
     creds = service_account.Credentials.from_service_account_info(info, scopes=["https://www.googleapis.com/auth/androidpublisher"])
     svc = build("androidpublisher", "v3", credentials=creds, cache_discovery=False)
     out = {}
+    # num_retries: Google answers 503 «service unavailable» now and then; retried with backoff (owner 2026-12-19, hub)
     for pkg in pkgs:
         def one():
-            edit = svc.edits().insert(packageName=pkg, body={}).execute()
+            edit = svc.edits().insert(packageName=pkg, body={}).execute(num_retries=4)
             tracks = {}
             for t in ("internal", "alpha", "beta", "production"):
-                rel = [r for r in svc.edits().tracks().get(packageName=pkg, editId=edit["id"], track=t).execute().get("releases", [])
+                rel = [r for r in svc.edits().tracks().get(packageName=pkg, editId=edit["id"], track=t).execute(num_retries=4).get("releases", [])
                        if r.get("status") in ("completed", "inProgress") and r.get("versionCodes")]
                 if rel:
                     code = max(int(c) for r in rel for c in r["versionCodes"])
                     name = next((r.get("name") for r in rel if str(code) in r["versionCodes"]), "") or ""
                     name = re.sub(r"^\d+ \((.*)\)$", r"\1", name)  # "432 (1.18)" -> "1.18"
                     tracks[t] = {"code": code, "name": name, "status": rel[0]["status"]}
-            svc.edits().delete(packageName=pkg, editId=edit["id"]).execute()
+            svc.edits().delete(packageName=pkg, editId=edit["id"]).execute(num_retries=4)
             return tracks
         out[pkg] = safe(f"Play {pkg}", one, None)
     return out

@@ -419,11 +419,16 @@
   function wireIosShortcutTaps() {
     var S = Cap.Plugins && Cap.Plugins.DgShortcuts;
     if (!S) return;
-    // dhamma.gift opens in the app (allowNavigation), other sites go to Safari (Capacitor's navigation policy); a path stays on
-    // the app's own origin.
+    // dhamma.gift (Table of Contents) opens in a browser sheet over the dictionary: inside the app's own WebView there was no
+    // way back (owner 2026-12-22). Other sites go to Safari (Capacitor's navigation policy); a path stays on the app's own origin.
     function go(route) {
       if (!route) return;
-      if (/^https:\/\//.test(route)) { location.href = route; return; }
+      if (/^https:\/\//.test(route)) {
+        var B = Cap.Plugins && Cap.Plugins.Browser;
+        if (B && /^https:\/\/dhamma\.gift\//.test(route)) B.open({ url: route }).catch(function () { location.href = route; });
+        else location.href = route;
+        return;
+      }
       if (route.charAt(0) !== '/' || route.charAt(1) === '/' || route.indexOf('\\') >= 0) return;
       try { var u = new URL(route, location.href); if (u.origin !== location.origin || u.pathname + u.search + u.hash === location.pathname + location.search + location.hash) return; location.href = u.href; }
       catch (e) { /* not an address */ }

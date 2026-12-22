@@ -6,7 +6,7 @@ ASC key from the GitHub secrets; every step prints what it found and what it did
   asc_release.py <bundle id> cancel                 take the version out of review (the submission is cancelled)
   asc_release.py <bundle id> set-build <number>     attach that processed build to the version
   asc_release.py <bundle id> set-text <json file>   update the version's texts: {"en-US": {"description": ..,
-                                                    "promotionalText": .., "keywords": .., "whatsNew": ..}, "ru": {..}}
+                                                    "promotionalText": .., "keywords": .., "whatsNew": .., "subtitle": ..}, "ru": {..}}
   asc_release.py <bundle id> new-version <x.y.z>    start the next version (every one is on sale): the update the stores get next
   asc_release.py <bundle id> set-version <x.y.z>    rename the version (a rejected 0.6.1 goes back as 0.6.2)
   asc_release.py <bundle id> submit                 send the version for review (again, after a rejection)
@@ -117,6 +117,22 @@ def set_text(bundle, path):
     aid = app_id(bundle)
     v = editable_version(aid)
     want = json.load(open(path))
+    # The subtitle lives in the app info (the one still editable), not in the version; a new locale there needs a name too.
+    subs = {loc: f.pop("subtitle") for loc, f in want.items() if loc != "play" and f.get("subtitle")}
+    if subs:
+        info = next(i for i in call("GET", f"/v1/apps/{aid}/appInfos")["data"]
+                    if i["attributes"].get("appStoreState") != "READY_FOR_SALE")
+        ilocs = {l["attributes"]["locale"]: l for l in call("GET", f"/v1/appInfos/{info['id']}/appInfoLocalizations")["data"]}
+        name = (ilocs.get("en-US") or next(iter(ilocs.values())))["attributes"]["name"]
+        for locale, sub in subs.items():
+            if locale in ilocs:
+                call("PATCH", f"/v1/appInfoLocalizations/{ilocs[locale]['id']}",
+                     {"data": {"type": "appInfoLocalizations", "id": ilocs[locale]["id"], "attributes": {"subtitle": sub}}})
+            else:
+                call("POST", "/v1/appInfoLocalizations",
+                     {"data": {"type": "appInfoLocalizations", "attributes": {"locale": locale, "name": name, "subtitle": sub},
+                               "relationships": {"appInfo": {"data": {"type": "appInfos", "id": info["id"]}}}}})
+            print(f"{locale}: subtitle {sub!r}")
     locs = {l["attributes"]["locale"]: l for l in call("GET", f"/v1/appStoreVersions/{v['id']}/appStoreVersionLocalizations")["data"]}
     for locale, fields in want.items():
         if locale == "play":

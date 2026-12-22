@@ -348,7 +348,7 @@ function capacitorStub() {
                     await LN.schedule({ notifications: [] });
                     const got = [before, window.__alarmArmed.size, window.__armed.size];
                     window.__armed = null; window.__alarmArmed = null;
-                    return JSON.stringify(got) === '[2,0,0]' || got;
+                    return JSON.stringify(got) === '[0,0,0]' || got;
                 }), true);
             // A test reminder (7990+) is not a plan: a change of the source then sets the real reminders again, not the test.
             if (stream === 'alarm') check('stream alarm: after a test reminder, a change of the source sets the real reminders again',

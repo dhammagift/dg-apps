@@ -35,8 +35,10 @@
       if ((url.searchParams.get('lang') || localStorage.getItem('siteLanguage')) !== 'ru') return false;
       var word = url.searchParams.get('q') || decodeURIComponent(m[1]);
       url.searchParams.delete('q');
-      url.pathname = '/ru/' + (word.indexOf('/') < 0 ? encodeURIComponent(word) : '');
-      if (word.indexOf('/') >= 0) url.searchParams.set('q', word);
+      // A word with a dot (sn56.11) in the path is looked for as a file: it stays ?q=, as extra.js dictUrl keeps it
+      var inPath = !/[/.]/.test(word);
+      url.pathname = '/ru/' + (inPath ? encodeURIComponent(word) : '');
+      if (!inPath) url.searchParams.set('q', word);
       url.searchParams.set('lang', 'ru');
       window.stop();   // the English page loads nothing more
       location.replace(url.href);
@@ -118,7 +120,7 @@
 
   // ---- launcher shortcuts ----------------------------------------------------------------
 
-  function shortcutsOn() { return localStorage.getItem(SHORTCUTS_FLAG) !== 'off'; }
+  function shortcutsOn() { return store(SHORTCUTS_FLAG) !== 'off'; }
 
   function readJson(key) {
     try { return JSON.parse(localStorage.getItem(key)) || []; } catch (e) { return []; }
@@ -248,7 +250,7 @@
     box.id = 'dg-shortcuts-toggle';
     box.checked = shortcutsOn();
     box.addEventListener('change', function () {
-      localStorage.setItem(SHORTCUTS_FLAG, box.checked ? 'on' : 'off');
+      try { localStorage.setItem(SHORTCUTS_FLAG, box.checked ? 'on' : 'off'); } catch (e) { /* no storage: the choice is lost */ }
       pushShortcuts();
     });
     sc.appendChild(box);
@@ -261,9 +263,9 @@
     pbox.className = 'sw';
     pbox.type = 'checkbox';
     pbox.id = 'dg-pali-toggle';
-    pbox.checked = localStorage.getItem('dgPaliBar') !== 'off';
+    pbox.checked = store('dgPaliBar') !== 'off';
     pbox.addEventListener('change', function () {
-      localStorage.setItem('dgPaliBar', pbox.checked ? 'on' : 'off');
+      try { localStorage.setItem('dgPaliBar', pbox.checked ? 'on' : 'off'); } catch (e) { /* no storage: the choice is lost */ }
       window.dispatchEvent(new Event('dg:pali-bar'));
     });
     pb.appendChild(pbox);

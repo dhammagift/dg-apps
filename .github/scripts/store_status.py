@@ -23,7 +23,8 @@ def get(url, headers=None, raw=False):
 
 
 def gh(path):
-    return get(GH + path, {"Authorization": f"Bearer {GH_TOKEN}", "Accept": "application/vnd.github+json"})
+    auth = {"Authorization": f"Bearer {GH_TOKEN}"} if GH_TOKEN else {}   # an empty token is a 401; without one public data is still given
+    return get(GH + path, {**auth, "Accept": "application/vnd.github+json"})
 
 
 def safe(label, fn, default=None):
@@ -68,15 +69,16 @@ def play_tracks(pkgs):
         def one():
             edit = svc.edits().insert(packageName=pkg, body={}).execute(num_retries=4)
             tracks = {}
-            for t in ("internal", "alpha", "beta", "production"):
-                rel = [r for r in svc.edits().tracks().get(packageName=pkg, editId=edit["id"], track=t).execute(num_retries=4).get("releases", [])
-                       if r.get("status") in ("completed", "inProgress") and r.get("versionCodes")]
-                if rel:
-                    code = max(int(c) for r in rel for c in r["versionCodes"])
-                    name = next((r.get("name") for r in rel if str(code) in r["versionCodes"]), "") or ""
-                    name = re.sub(r"^\d+ \((.*)\)$", r"\1", name)  # "432 (1.18)" -> "1.18"
-                    tracks[t] = {"code": code, "name": name, "status": rel[0]["status"]}
-            svc.edits().delete(packageName=pkg, editId=edit["id"]).execute(num_retries=4)
+            try:
+                for t in ("internal", "alpha", "beta", "production"):
+                    rel = [r for r in svc.edits().tracks().get(packageName=pkg, editId=edit["id"], track=t).execute(num_retries=4).get("releases", [])
+                           if r.get("status") in ("completed", "inProgress") and r.get("versionCodes")]
+                    if rel:
+                        best = max(rel, key=lambda r: max(int(c) for c in r["versionCodes"]))
+                        name = re.sub(r"^\d+ \((.*)\)$", r"\1", best.get("name") or "")  # "432 (1.18)" -> "1.18"
+                        tracks[t] = {"code": max(int(c) for c in best["versionCodes"]), "name": name, "status": best["status"]}
+            finally:  # never left open in the console
+                safe(f"Play {pkg}, closing the edit", lambda: svc.edits().delete(packageName=pkg, editId=edit["id"]).execute(num_retries=4))
             return tracks
         out[pkg] = safe(f"Play {pkg}", one, None)
     return out
@@ -207,7 +209,7 @@ def main():
     REPO = "dhammagift/dg-apps"
     PC, ASC_URL = "https://play.google.com/console", "https://appstoreconnect.apple.com/apps"
 
-    play = play_tracks(["gift.dhamma.twa", "gift.dhamma.pali", "gift.dhamma.uposatha", "gift.dhamma.noapp"]) if os.environ.get("PLAY_JSON") else {}
+    play = (safe("Google Play key", lambda: play_tracks(["gift.dhamma.twa", "gift.dhamma.pali", "gift.dhamma.uposatha", "gift.dhamma.noapp"])) if os.environ.get("PLAY_JSON") else None) or {}
     asc = safe("App Store Connect key", asc_client) if os.environ.get("ASC_KEY_P8") else None
 
     # The version an app shows in its menu: versionName (build). The build numbers alone (562, 565) read like nothing the owner
@@ -357,10 +359,11 @@ def main():
             raise
     fd = safe("F-Droid", fdroid, {}) or {}
     fd_live = fd.get("packages", [{}])[0].get("versionName", "") if fd.get("packages") else ""
+    fd_fresh = bool(fd_live) and fd_live == rel[0]   # neither source answered: "" == "" is not "up to date"
     rows.append({"key": "noapp-droid", "product": "Not App", "platform": "Android", "store": "F-Droid",
                  "live": fd_live or "—", "testing": f"заявка: {mr.get('state', '?')}" if not fd_live else "—", "ours": rel[0] or "—",
-                 "status": "свежая" if fd_live == rel[0] else "на проверке",
-                 "action": "Всё свежее." if fd_live == rel[0] else "Заявка в F-Droid, ждём проверку.",
+                 "status": "свежая" if fd_fresh else "на проверке",
+                 "action": "Всё свежее." if fd_fresh else "Заявка в F-Droid, ждём проверку.",
                  "store_url": "https://f-droid.org/packages/gift.dhamma.noapp.droid/" if fd_live else mr.get("web_url", ""),
                  "console_url": "https://gitlab.com/fdroid/fdroiddata/-/merge_requests/51906",
                  "repo_url": "https://github.com/dhammagift/notApp", "apk_url": "", "testflight_url": ""})

@@ -375,7 +375,7 @@ public class ReleaseChecksTest {
         // lacking the site's ids - with the gate asked first (the old way) this round was refused as 'needsApp'.
         try (ActivityScenario<MainActivity> s4 = ActivityScenario.launch(MainActivity.class)) {
             until(s4, "document.readyState === 'complete' && typeof window.__dgCheckSiteUpdate === 'function'", 40000);
-            js(s4, "(function(){var of=window.fetch;window.fetch=function(u,o){if(u==='/site-manifest.json')return of(u,o).then(function(r){return r.json()}).then(function(m){m.ids=['dg-only-this-id'];delete m.commit;m.built='2000-01-01T00:00:00Z';return new Response(JSON.stringify(m),{headers:{'Content-Type':'application/json'}})});return of(u,o)};window.__up='';window.__dgCheckSiteUpdate().then(function(r){window.__up=r.state},function(e){window.__up='err '+e});return 1})()");
+            js(s4, "(function(){var of=window.fetch;window.fetch=function(u,o){if(u==='/site-manifest.json')return of(u,o).then(function(r){return r.json()}).then(function(m){m.ids=['dg-only-this-id'];delete m.commit;delete m.hashes['/app-src/search/index.html'];m.built='2000-01-01T00:00:00Z';return new Response(JSON.stringify(m),{headers:{'Content-Type':'application/json'}})});return of(u,o)};window.__up='';window.__dgCheckSiteUpdate().then(function(r){window.__up=r.state},function(e){window.__up='err '+e});return 1})()");
             until(s4, "window.__up !== ''", 120000);
             String up = js(s4, "String(window.__up)");
             check("17-update-with-new-ids-taken", "new".equals(up), "the round said " + up + " (needsApp = the gate refused it)");

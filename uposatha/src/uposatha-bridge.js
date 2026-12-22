@@ -333,9 +333,10 @@
   var UNIQUE_BASE = 1000000;
   function isUnique(id) { return (id >= UNIQUE_BASE && id < UNIQUE_BASE + 10000000) || id === RENEW_ID; }
   function isPageId(id) { return id >= NATIVE_ID_BASE && id < NATIVE_ID_BASE + PAGE_IDS; }
+  function atOf(n) { return (n.schedule && n.schedule.at && new Date(n.schedule.at).getTime()) || 0; }   // 0: no date, or not a date
   function uniqueId(n) {
     if (!isPageId(n.id)) return n.id;   // the test reminders (7990+) keep theirs
-    var at = n.schedule && n.schedule.at ? new Date(n.schedule.at).getTime() : 0;
+    var at = atOf(n);
     return UNIQUE_BASE + (Math.floor(at / 60000) % 1000000) * 10 + (n.id % 10);
   }
   // The last word of the list (dg-apps U2): a quiet notice a minute after the last reminder set, that they end there unless the
@@ -498,14 +499,14 @@
             if (plan) lastSchedule = o;
             // The picture of the reminders (docs/launch-screens/uposatha-notification.png: the mirror, the bowl, the brush),
             // shown at the right of the notification; the sound channel is the reader's.
-            var list = ((o && o.notifications) || []).map(function (n) {
+            var list = notes.filter(function (n) { return !isPageId(n.id) || atOf(n); }).map(function (n) {   // a page's reminder without a date has no id of its own
               var at = n.schedule && n.schedule.at ? new Date(n.schedule.at) : null;
               // The status-bar icon is the moon of the day the reminder is for.
               var moon = at && !isNaN(at) ? { smallIcon: moonName('ic_stat_moon', moonIndexAt(at)) } : {};
               return Object.assign({ largeIcon: 'uposatha_notification' }, moon, n, { id: uniqueId(n), channelId: suffixed(n.channelId) });
             });
             var last = 0;
-            ((o && o.notifications) || []).forEach(function (n) { if (isPageId(n.id) && n.schedule && n.schedule.at) last = Math.max(last, new Date(n.schedule.at).getTime()); });
+            ((o && o.notifications) || []).forEach(function (n) { if (isPageId(n.id)) last = Math.max(last, atOf(n)); });
             var ready = [];
             list.forEach(function (n) { if (/-silent$/.test(n.channelId || '')) ready.push(silentChannel(n.channelId)); });
             if (last) {
@@ -528,7 +529,11 @@
             // arrived meanwhile, so other minutes and other ids) cancelled nothing and both stayed armed, with their sound alarms
             // past Android's 500 alarms per app - the plugin threw on every opening (owner's phone, 2026-10-25: a crash loop).
             var run = function () {
-              return (plan ? clearArmed(target) : Promise.resolve()).then(function () { return Promise.all(ready); }).then(function () { return items.length ? alarm.schedule({ items: items }) : null; }).then(function () { return list.length ? target.schedule(Object.assign({}, o, { notifications: list })) : { notifications: [] }; }).then(function (res) {
+              return (plan ? clearArmed(target) : Promise.resolve()).then(function () { return Promise.all(ready); }).then(function () { return items.length ? alarm.schedule({ items: items }) : null; }).then(function () { return list.length ? target.schedule(Object.assign({}, o, { notifications: list })) : { notifications: [] }; }).catch(function (e) {
+                // Refused: no sound without its notification either; the page plans again at its next paint
+                if (!items.length) throw e;
+                return Promise.resolve(alarm.cancel({ ids: items.map(function (i) { return i.id; }) })).catch(function () {}).then(function () { throw e; });
+              }).then(function (res) {
                 if (list.length) setTimeout(function () { refreshDnd().then(maybeAskDnd); }, 2500);   // the page has settled; is the access there?
                 return res;
               });
@@ -572,15 +577,26 @@
         if (key === 'schedule') {
           return function (o) {
             var notes = (o && o.notifications) || [];
-            if (!notes.length || notes.some(function (n) { return isPageId(n.id); })) lastSchedule = o;   // a plan, not a test (as on Android)
+            var plan = !notes.length || notes.some(function (n) { return isPageId(n.id); });   // a plan, not a test (as on Android)
+            if (plan) lastSchedule = o;
             var items = ((o && o.notifications) || []).map(function (n) {
               var at = n.schedule && n.schedule.at ? new Date(n.schedule.at).getTime() : 0;
               // first: an Uposatha reminder (the page marks it), set ahead of the meal and parts ones within the ~60
               return { id: uniqueId(n), title: n.title || '', body: n.body || '', at: at, sound: rawSoundOf(n.channelId) === 'own' ? '' : rawSoundOf(n.channelId), first: !!(n.extra && n.extra.upo) };
             }).filter(function (i) { return i.at > 0; });
+            // A plan replaces the one before it and waits its turn (as on Android): DgNotify adds to its list, so of two plans made
+            // at once, each after its own cancel, both stayed.
+            var run = function () {
+              return (plan ? N().getPending().then(function (p) {
+                var ids = ((p && p.notifications) || []).map(function (n) { return n.id; }).filter(isUnique);
+                return ids.length ? N().cancel({ ids: ids }) : null;
+              }) : Promise.resolve()).then(function () { return N().schedule({ items: items, renew: renewText() }); });
+            };
+            var done = planQueue.then(run);
+            planQueue = done.catch(function () {});
             // The whole list is kept natively and the next ~60 of it are set (iOS holds 64), topped up at every start, return
             // to the front and background refresh; the notice of renewText() follows the last one set (dg-apps U2).
-            return N().schedule({ items: items, renew: renewText() }).then(function () { return { notifications: items.map(function (i) { return { id: i.id }; }) }; });
+            return done.then(function () { return { notifications: items.map(function (i) { return { id: i.id }; }) }; });
           };
         }
         if (key === 'cancel') return function (o) { return N().cancel({ ids: nativeIds(((o && o.notifications) || []).map(function (n) { return n.id; })) }); };
@@ -596,9 +612,9 @@
     var S = Cap.Plugins && Cap.Plugins.DgShortcuts;
     if (!S) return;
     function go(route) {
-      if (!route) return;
-      try { var u = new URL(route, location.href); if (u.pathname + u.search === location.pathname + location.search) return; } catch (e) { /* a route the URL parser refuses is still tried */ }
-      location.href = route;
+      // Only a path of the app's own origin (as in the dictionary's bridge)
+      if (!route || route.charAt(0) !== '/' || route.charAt(1) === '/' || route.indexOf('\\') >= 0) return;
+      try { var u = new URL(route, location.href); if (u.origin === location.origin && u.pathname + u.search !== location.pathname + location.search) location.href = u.href; } catch (e) { /* not an address */ }
     }
     if (typeof S.addListener === 'function') S.addListener('shortcut', function (ev) { go(ev && ev.route); });
     if (typeof S.launchRoute === 'function') Promise.resolve(S.launchRoute()).then(function (r) { go(r && r.route); }).catch(function () { /* none waiting */ });
@@ -611,20 +627,14 @@
     var LN = Cap.Plugins && Cap.Plugins.LocalNotifications;
     if (!LN) return Promise.resolve();
     return Promise.all(Object.keys(lastChannels).map(function (id) { return LN.createChannel(lastChannels[id]); }))
-      .then(function () { return LN.getPending(); })
-      .then(function (p) {
-        var ours = ((p && p.notifications) || []).filter(function (n) { return isPageId(n.id); }).map(function (n) { return { id: n.id }; });
-        return ours.length ? LN.cancel({ notifications: ours }) : null;
-      })
       // What is replayed is only what is still ahead: LocalNotifications fires an `at` already in the past at once (its own
       // catch-up), so replaying a schedule that has since partly come due would ring for reminders the reader has already
       // heard. The sound source is a setting of the moment, not a reason to repeat a reminder.
       .then(function () {
-        var items = ((lastSchedule && lastSchedule.notifications) || []).filter(function (n) {
-          var at = n.schedule && n.schedule.at ? new Date(n.schedule.at).getTime() : 0;
-          return at > Date.now();
-        });
-        return items.length ? LN.schedule(Object.assign({}, lastSchedule, { notifications: items })) : null;
+        // Nothing planned by the page yet (its own start is still under way): what is armed stays, there is nothing to replace it with.
+        if (!lastSchedule) return null;
+        // A plan takes back what is armed itself, in its turn (schedule: planQueue, clearArmed); an empty one does only that.
+        return LN.schedule(Object.assign({}, lastSchedule, { notifications: (lastSchedule.notifications || []).filter(function (n) { return atOf(n) > Date.now(); }) }));
       })
       .catch(function (e) { console.log('[dg-uposatha-stream] could not move the reminders:', (e && e.message) || e); });
   }
@@ -1038,11 +1048,12 @@
 
   // Where a proof reads the page's own measurements from: the iOS DEBUG plugin writes a file in the
   // app's Documents; on Android the same JSON goes through DgSite (files/site/), which the emulator
-  // check reads with `adb shell run-as`. A shipped app has neither, and loses nothing.
+  // check reads with `adb shell run-as` - only when that check asked for it (?drawer=1): a shipped app writes nothing.
   function sendReport(obj) {
     var Self = Cap.Plugins && Cap.Plugins.DgSelfTest;
     if (Self && typeof Self.report === 'function') { Self.report(obj).catch(function () {}); return; }
     var Site = Cap.Plugins && Cap.Plugins.DgSite;
+    if (!/[?&]drawer=1/.test(location.search)) return;
     if (!Site || typeof Site.put !== 'function' || typeof window.btoa !== 'function') return;
     try {
       Site.put({ path: '/dg-edgetoedge.json', data: window.btoa(unescape(encodeURIComponent(JSON.stringify(obj)))) })

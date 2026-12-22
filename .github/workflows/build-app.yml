@@ -81,7 +81,7 @@ on:
         type: boolean
         default: false
       screenshots:
-        description: 'Take the App Store screenshots (all three apps; the Dictionary and Uposatha sets are also uploaded to their App Store Connect listings, never sent for review). Only on request (owner, 2026-09-30: once, when a listing needs new pictures — not on every run, not on a tag).'
+        description: 'Take the App Store screenshots of the apps this run builds (Dhamma.Gift; the Dictionary with dict_only, Uposatha with uposatha). The Dictionary and Uposatha sets are also uploaded to their App Store Connect listings when run from main, never sent for review. Only on request (owner, 2026-09-30: once, when a listing needs new pictures — not on every run, not on a tag).'
         required: false
         type: boolean
         default: false
@@ -323,6 +323,9 @@ jobs:
       # Each app's build number (versionCode / CFBundleVersion): its own counter, read from the stores and the
       # app's version.properties (build_floor), not the run number. The rule is in .github/scripts/build_numbers.py.
       # A store this run uploads to must answer, or the run stops here instead of at the upload an hour later.
+      - name: Packages for the build numbers (their own step - no store key is in its environment)
+        run: pip install --quiet google-api-python-client google-auth 'pyjwt[crypto]'
+
       - name: Build numbers (one counter per app)
         id: num
         env:
@@ -334,7 +337,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          pip install --quiet google-api-python-client google-auth 'pyjwt[crypto]'
           python3 .github/scripts/build_numbers.py | tee -a "$GITHUB_OUTPUT"
           { echo ""; echo "Build numbers: $(grep -h _number= "$GITHUB_OUTPUT" | tr '\n' ' ')"; } >> "$GITHUB_STEP_SUMMARY"
 
@@ -1184,6 +1186,11 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      # Signed: the key is not needed any more, so it does not stay on the runner's disk
+      - name: Remove the release keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.keystore"
+
       # 214 MB per run, and phones download the site's own copy, not this one: kept two days, for a
       # look at what this run tested against (and for the GitHub release of a tag, which takes it
       # from here within the same run).
@@ -1218,8 +1225,9 @@ jobs:
   # artifacts if ever needed.
   github-release:
     name: GitHub release (Dhamma.Gift tag)
-    needs: [plan, unit, build]
-    if: needs.plan.outputs.github_release == 'true'
+    # The same gate as the Play upload: what the emulator tests refused is not given out here either
+    needs: [plan, unit, build, android-tests]
+    if: needs.plan.outputs.github_release == 'true' && needs.build.outputs.android_ok == 'true'
     runs-on: ubuntu-24.04   # pinned: ubuntu-latest became 26.04, where playwright --with-deps finds no libicu74/libvpx9 (2026-11-12)
     timeout-minutes: 15
     permissions:
@@ -1659,6 +1667,11 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      # Signed: the key is not needed any more, so it does not stay on the runner's disk
+      - name: Remove the release keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.keystore"
+
       - name: Platform verdict (what this build gives each store)
         if: always()
         run: |
@@ -2036,6 +2049,11 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      # Signed: the key is not needed any more, so it does not stay on the runner's disk
+      - name: Remove the release keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.keystore"
+
       - name: Platform verdict (what this build gives each store)
         if: always()
         run: |
@@ -2396,8 +2414,13 @@ jobs:
           test/ios-sim/drive.sh --out .tmp/ios-tour-ipad --device "iPad Pro 13-inch (M5)" \
             --app ios/DerivedData/Build/Products/Debug-iphonesimulator/App.app
 
+      - name: Package for the upload (its own step - no App Store key is in its environment)
+        if: ${{ !inputs.screenshots_local && github.ref == 'refs/heads/main' }}
+        run: pip3 install --quiet --break-system-packages cryptography
+
+      # From main only, as every other store upload (plan's guard looks at releases, not at pictures)
       - name: Upload to App Store Connect (version 1.0, en-US) — never sent for review
-        if: ${{ !inputs.screenshots_local }}
+        if: ${{ !inputs.screenshots_local && github.ref == 'refs/heads/main' }}
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
@@ -2406,7 +2429,6 @@ jobs:
           if [ -z "$ASC_KEY_ID" ] || [ -z "$ASC_ISSUER_ID" ] || [ -z "$ASC_KEY_P8" ]; then
             echo "::notice::App Store Connect signing secrets are not set — screenshots stay only in the workflow artifact."
           else
-            pip3 install --quiet --break-system-packages cryptography
             SETS=(--set APP_IPHONE_65=dict/.tmp/ios-tour-iphone)
             if [ -n "$(ls -A dict/.tmp/ios-tour-ipad/*.png 2>/dev/null)" ]; then
               SETS+=(--set APP_IPAD_PRO_3GEN_129=dict/.tmp/ios-tour-ipad)
@@ -2526,8 +2548,13 @@ jobs:
           test/ios-sim/drive.sh --out .tmp/ios-tour-ipad --device "iPad Pro 13-inch (M5)" \
             --app ios/DerivedData/Build/Products/Debug-iphonesimulator/App.app
 
+      - name: Package for the upload (its own step - no App Store key is in its environment)
+        if: ${{ !inputs.screenshots_local && github.ref == 'refs/heads/main' }}
+        run: pip3 install --quiet --break-system-packages cryptography
+
+      # From main only, as every other store upload (plan's guard looks at releases, not at pictures)
       - name: Upload to App Store Connect (version 1.0, en-US) — never sent for review
-        if: ${{ !inputs.screenshots_local }}
+        if: ${{ !inputs.screenshots_local && github.ref == 'refs/heads/main' }}
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
@@ -2536,7 +2563,6 @@ jobs:
           if [ -z "$ASC_KEY_ID" ] || [ -z "$ASC_ISSUER_ID" ] || [ -z "$ASC_KEY_P8" ]; then
             echo "::notice::App Store Connect signing secrets are not set — screenshots stay only in the workflow artifact."
           else
-            pip3 install --quiet --break-system-packages cryptography
             SETS=(--set APP_IPHONE_65=uposatha/.tmp/ios-tour-iphone)
             if [ -n "$(ls -A uposatha/.tmp/ios-tour-ipad/*.png 2>/dev/null)" ]; then
               SETS+=(--set APP_IPAD_PRO_3GEN_129=uposatha/.tmp/ios-tour-ipad)

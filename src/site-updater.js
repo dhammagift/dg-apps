@@ -51,8 +51,20 @@
       var dir = from.replace(/[^/]*$/, '');
       while ((m = rel.exec(text))) {
         if (/^(?:https?:|\/\/|#)/.test(m[1])) continue;
-        found.push(m[1].charAt(0) === '/' ? m[1] : dir + m[1]);
+        found.push(m[1].charAt(0) === '/' ? m[1] : new URL(dir + m[1], SITE).pathname);   // "../" resolved
       }
+    }
+    return found;
+  }
+  // The files a page itself loads (its script and link tags, not the paths its inline scripts mention).
+  function pageFiles(html, path) {
+    var found = [], m, re = /<(?:script|link)\b[^>]*?\s(?:src|href)="([^"]+)"/g;
+    html = html.replace(/<!--[\s\S]*?-->/g, '');
+    while ((m = re.exec(html))) {
+      try {
+        var u = new URL(m[1], SITE + path);
+        if (u.origin === SITE && /\.(js|css|svg|png|webp|woff2?|json)$/.test(u.pathname)) found.push(u.pathname);
+      } catch (e) { /* not an address */ }
     }
     return found;
   }
@@ -213,7 +225,7 @@
   }
   function unimplemented(e) { return !!e && e.code === 'UNIMPLEMENTED'; }
   function forgetDownloads() {
-    try { ['dgSiteHashes', 'dgSiteCheckedAt', 'dgSiteFresh', 'dgSiteBoots'].forEach(function (k) { localStorage.removeItem(k); }); } catch (e) { /* ignore */ }
+    try { ['dgSiteHashes', 'dgSiteTime', 'dgSiteCheckedAt', 'dgSiteFresh', 'dgSiteBoots'].forEach(function (k) { localStorage.removeItem(k); }); } catch (e) { /* ignore */ }
   }
 
   // New files that stop the page from starting must not trap the app: three STARTS of the app in a row in which no page ran
@@ -238,6 +250,7 @@
           forgetDownloads();
           try { localStorage.setItem('dgSiteBroke', '1'); } catch (e) { /* ignore */ }
           console.log('[dg-site] the downloaded files did not start the page: back to the bundled copy');
+          if (window.location && window.location.reload) window.location.reload();
         }, function () { /* try again at the next start */ });
         return;
       }
@@ -272,13 +285,18 @@
 
   // A new version of the app brings a new bundle: what an older version downloaded (it sits in front of the bundled files, and its
   // hashes are compared with the site instead of the bundle's) is dropped, so the bundle is the starting point again.
+  var clearing = null;   // the drop under way: a check waits for it, or it would wipe what the check has just stored
   (function versionGuard() {
     var DS = Cap.Plugins && Cap.Plugins.DgSite, v = window.__DG_APP_VERSION__;
     if (!v || !DS || typeof DS.clear !== 'function' || store('dgAppVersion') === v) return;
-    DS.clear().then(function () {
-      forgetDownloads();
-      try { localStorage.setItem('dgAppVersion', v); } catch (e) { /* no storage */ }
-    }, function () { /* try again at the next start */ });
+    var had = false;
+    clearing = Promise.resolve().then(function () { return DS.list(); }).then(function (r) { had = !!(r && r.files && r.files.length); }, function () { /* no list: no reload */ })
+      .then(function () { return DS.clear(); }).then(function () {
+        forgetDownloads();
+        try { localStorage.setItem('dgAppVersion', v); } catch (e) { /* no storage */ }
+        // Files were still there: this page started on the older version's (Dhamma.Gift's native side drops them first, Dict's and Uposatha's do not)
+        if (had && store('dgAppVersion') === v && window.location && window.location.reload) window.location.reload();
+      }, function () { /* try again at the next start */ }).then(function () { clearing = null; });
   })();
 
   function b64bytes(s) {
@@ -293,6 +311,7 @@
   // with e.definite when the site answered and the answer is no (no list, not signed, a bad signature, another site's).
   function signedSiteManifest() {
     return fetch(SITE + '/app-site-manifest.json', { cache: 'no-cache' }).then(function (r) {
+      if (r.status >= 500 || r.status === 429) throw new Error('HTTP ' + r.status + ' for the file list');   // a restart or a limit: asked again soon
       if (!r.ok) throw definite('the site has no signed file list (HTTP ' + r.status + ')');
       return r.json();
     }).then(function (env) {
@@ -310,7 +329,10 @@
   // Is the site's build newer than the bundle? Built from a known commit (Dhamma.Gift): the site must have moved on FROM it (its
   // list carries the last commits of its history, `contains`), not merely be later - a later fix made on an older line of the
   // code would still lack the bundle's own changes. Otherwise: the site's commit is later than the moment the bundle was built.
+  // And never older than what was taken last (dgSiteTime): an old list keeps its good signature, so a stale copy of the site could
+  // otherwise bring back files that were since fixed.
   function siteIsNewer(bundle, site) {
+    if (site.commitTime < (parseInt(store('dgSiteTime'), 10) || 0)) return false;
     if (bundle.commit) return site.commit !== bundle.commit && (site.contains || []).indexOf(bundle.commit.slice(0, 12)) >= 0;
     var built = Math.floor((Date.parse(bundle.built || '') || 0) / 1000);
     return !!built && site.commitTime > built;
@@ -325,6 +347,7 @@
     var DS = Cap.Plugins && Cap.Plugins.DgSite;
     var res = { state: 'current' };
     if (!DS || !window.crypto || !crypto.subtle) return Promise.resolve({ state: 'failed' });
+    if (clearing) return clearing.then(function () { return updateSite(force); });
     // no network unless a person asks - or, with checkEvery, once that much time has passed since the last good check
     // (owner 2026-11-12, Uposatha: nobody knows to press "check", let alone when)
     var every = SITE_CONFIG.checkEvery || SITE_CHECK_EVERY, last = parseInt(store('dgSiteCheckedAt'), 10) || 0;
@@ -358,7 +381,7 @@
     function run(bundle, site) {
       var ok = SITE_CONFIG.updatable || function () { return true; };
       var queue = bundle.files.filter(ok), seen = {}, changes = [], written = [], shown = 0, fetched = 0, failed = 0, mainKept = false, refused = false;
-      bundle.files.forEach(function (f) { seen[f] = 1; });
+      bundle.files.concat(bundle.own || []).forEach(function (f) { seen[f] = 1; });   // own: in the app, but not a copy of the site's file
       function urlOf(path) { var from = SITE_CONFIG.urlFor(path); return /^https?:\/\//.test(from) ? from : SITE + from; }
       // The list names the site's own files by path and anything elsewhere (Dict's icons from dhamma.gift) by full URL.
       function listed(url) { return site.hashes[url.indexOf(SITE + '/') === 0 ? url.slice(SITE.length) : url]; }
@@ -410,14 +433,16 @@
         return order.reduce(function (p, g) { return p.then(function () { return group(groups[g].slice()); }); }, Promise.resolve());
       }
       function group(list) {
-        var made = [], broken = false, due = false, main = (list[0].group || 'main') === 'main';
+        if (failed) return Promise.resolve();
+        var made = [], needs = [], broken = false, due = false, main = (list[0].group || 'main') === 'main';
         // Taken together or not at all: the page and the bundles it calls are one piece (any of them changed = all are made again)
         list.forEach(function (pg) {
           (pg.sources || [pg.source]).forEach(function (src) { var w = listed(urlOf(src)); if (!w) broken = true; });
         });
         if (broken) { if (main) mainKept = true; return Promise.resolve(); }   // the site does not vouch for a source: the app's own copies stay
         function keyOf(pg) { return (pg.sources || [pg.source]).map(function (src) { return listed(urlOf(src)); }).join(','); }
-        list.forEach(function (pg) { if (keyOf(pg) !== hashes['page:' + pg.path]) due = true; });
+        function hadOf(pg) { return hashes['page:' + pg.path] || (pg.sources || [pg.source]).map(function (src) { return (bundle.hashes || {})[src]; }).join(','); }
+        list.forEach(function (pg) { if (keyOf(pg) !== hadOf(pg)) due = true; });
         if (!due) return Promise.resolve();
         function one() {
           var pg = list.shift();
@@ -436,20 +461,27 @@
               });
             });
           })).then(function (texts) {
-            var out = pg.make(pg.sources ? texts : texts[0]);
+            var out;
+            try { out = pg.make(pg.sources ? texts : texts[0]); } catch (e) { e.cannotMake = true; throw e; }
+            if (/\.html$/.test(pg.path)) needs = needs.concat(pageFiles(out, pg.path));
             made.push({ path: pg.path, data: bytesToBase64(new TextEncoder().encode(out)), sha: keyOf(pg), key: 'page:' + pg.path, known: true });
             return one();
           });
         }
-        return one().then(function () { Array.prototype.push.apply(changes, made); },
-          function (e) { if (main) mainKept = true; console.log('[dg-site] the page and its bundles are kept as they are: ' + ((e && e.message) || e)); });
+        return one().then(function () {
+          Array.prototype.push.apply(changes, made);
+          needs.forEach(function (p) { if (!seen[p] && ok(p)) { seen[p] = 1; queue.push(p); } });
+        }, function (e) {
+          // not fetched, or not the listed bytes: the round fails, as for any other file
+          if (!e || !e.cannotMake) { failed++; console.log('[dg-site] ' + ((e && e.message) || e) + ': nothing applied'); return; }
+          if (main) mainKept = true; console.log('[dg-site] the page and its bundles are kept as they are: ' + ((e && e.message) || e)); });
       }
       // The app's own page stays (it could not be made from the site's source) while the site's scripts change: the gate decides.
       function gated() {
         if (!mainKept || !SITE_CONFIG.gate || failed || !changes.length) return Promise.resolve(true);
         return Promise.resolve(SITE_CONFIG.gate(bundle)).then(function (open) { refused = !open; return open; }, function () { refused = true; return false; });
       }
-      return next().then(pages).then(gated).then(function (open) {
+      return next().then(pages).then(next).then(gated).then(function (open) {
         if (!open) return null;
         // All or nothing: a half-fetched update would leave a page next to the old files it was written against, and a
         // check that could not finish is not a check (it used to be stamped as done, and nothing was tried again for 12 hours).
@@ -461,7 +493,8 @@
           written.forEach(function (c) { hashes[c.key || c.path] = c.sha; if (c.known) shown++; });
           try {
             localStorage.setItem('dgSiteHashes', JSON.stringify(hashes));
-            localStorage.setItem('dgSiteFresh', 'pending');
+            localStorage.setItem('dgSiteTime', String(site.commitTime));
+            localStorage.setItem('dgSiteFresh', staged ? 'pending' : '1');   // not kept apart (Dict, Uposatha): the next page already runs on them
             localStorage.setItem('dgSiteBoots', '0');
           } catch (e) { /* no storage: it is checked again next time */ }
         }, rollback);

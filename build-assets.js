@@ -25,6 +25,8 @@
 const fs = require('fs');
 const path = require('path');
 const { NODEJS_ROOT, LEGACY_ASSETS, WWW, SRC, requireNodeRoot, f, l } = require('./paths');
+const pageEdits = require('./src/page-transforms');
+requireNodeRoot();   // first: the lists below are read from dg-node as this file loads
 
 // Every file this script copies is hashed right after the copy: writeSiteManifest() calls a file "verbatim" (the site serves the very
 // same bytes, so the app may take a newer copy from the site) only if it is still what the copy made.
@@ -323,9 +325,7 @@ function copyReaderImages() {
     }
     const destDir = path.join(WWW, 'reader', 'images');
     fs.mkdirSync(destDir, { recursive: true });
-    for (const name of fs.readdirSync(srcDir)) {
-        fs.copyFileSync(path.join(srcDir, name), path.join(destDir, name));
-    }
+    copyTree(srcDir, destDir);
 }
 
 // settings/index.html is copied verbatim (via ASSETS above) on every run — this patches the
@@ -516,7 +516,7 @@ function copyTree(from, to) {
     for (const entry of fs.readdirSync(from, { withFileTypes: true })) {
         const src = path.join(from, entry.name);
         const dest = path.join(to, entry.name);
-        if (entry.isDirectory()) copyTree(src, dest);
+        if (fs.statSync(src).isDirectory()) copyTree(src, dest);   // statSync: a link to a directory is one too
         else fs.copyFileSync(src, dest);
     }
 }
@@ -589,9 +589,11 @@ function copyNative(name, to) {
         `window.DG_SITE_ONLY_PATHS = ${JSON.stringify(SITE_ONLY_PATHS)};\n` +
         `window.DG_SITE_PREFIXES = ${JSON.stringify(SITE_PREFIXES)};\n` +
         `window.DG_BUNDLED_PAGES = ${JSON.stringify(bundledPages())};\n`;
-    const body = fs.readFileSync(path.join(SRC, name), 'utf8')
+    const source = fs.readFileSync(path.join(SRC, name), 'utf8'), UPDATER = /^.*\/\/ @site-updater .*\r?\n/m;
+    if (name === 'native-bridge.js' && !UPDATER.test(source)) throw new Error('build-assets.js: src/native-bridge.js has no "// @site-updater" line - the app would be built without its updates from the site');
+    const body = source
         // page-transforms.js first: SITE_CONFIG.pages makes the site's page the app's with the very edits build-page.js makes
-        .replace(/^.*\/\/ @site-updater .*\n/m, () => fs.readFileSync(path.join(SRC, 'page-transforms.js'), 'utf8') + fs.readFileSync(path.join(SRC, 'site-updater.js'), 'utf8'));
+        .replace(UPDATER, () => fs.readFileSync(path.join(SRC, 'page-transforms.js'), 'utf8') + fs.readFileSync(path.join(SRC, 'site-updater.js'), 'utf8'));
     fs.writeFileSync(to, head + `window.__DG_APP_VERSION__ = ${JSON.stringify(appStamp())};\n` + body);
 }
 
@@ -894,6 +896,7 @@ function copyMemoApp() {
             fs.rmSync(path.join(dest, 'sso.html'), { force: true });
             // The app opens the Google sign-in page on the site, in the system browser (native-bridge.js).
             fs.rmSync(path.join(dest, 'app-google.html'), { force: true });
+            fs.rmSync(path.join(dest, 'app-apple.html'), { force: true });
         }
     }
     // Pull to refresh on these pages too (owner 2026-11-01: the sign-in page did not refresh): the gesture is the app's, but a
@@ -901,8 +904,7 @@ function copyMemoApp() {
     for (const page of ['memo', 'ru/memo', 'login', 'ru/login']) {
         const file = path.join(WWW, page, 'index.html');
         if (!fs.existsSync(file)) continue;
-        let html = fs.readFileSync(file, 'utf8');
-        if (!html.includes('/pull-refresh.js')) fs.writeFileSync(file, html.replace('</body>', '<script src="/pull-refresh.js"></script>\n</body>'), 'utf8');
+        fs.writeFileSync(file, pageEdits.pullRefreshTag(fs.readFileSync(file, 'utf8')), 'utf8');
     }
     return fs.readdirSync(path.join(WWW, 'memo')).length;
 }
@@ -912,7 +914,6 @@ function copyMemoApp() {
 // Settings once did the same (see native-bridge.js / DgTextRouter.settingsUrl). Rewritten to the
 // explicit file, in every bundled page, because the memo app links to /memo/ itself.
 function resolveDirectoryLinksEverywhere() {
-    const DIRS = ['memo', 'settings', 'login'];
     let patched = 0;
     const walk = (dir) => {
         for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -924,8 +925,7 @@ function resolveDirectoryLinksEverywhere() {
             }
             if (!entry.name.endsWith('.html')) continue;
             const html = fs.readFileSync(full, 'utf8');
-            let next = html;
-            for (const d of DIRS) next = next.split(`href="/${d}/"`).join(`href="/${d}/index.html"`);
+            const next = pageEdits.linkDirs(html);   // src/page-transforms.js: the same edits the app makes itself
             if (next !== html) { fs.writeFileSync(full, next, 'utf8'); patched++; }
         }
     };
@@ -945,7 +945,6 @@ function resolveDirectoryLinksEverywhere() {
 // www/, next to the directory links above.
 function injectBridgeIntoPages() {
     let patched = 0;
-    const tag = '<script src="/native-bridge.js"></script>';
     const walk = (dir) => {
         for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
             const full = path.join(dir, entry.name);
@@ -955,21 +954,15 @@ function injectBridgeIntoPages() {
                 continue;
             }
             if (!entry.name.endsWith('.html')) continue;
-            let html = fs.readFileSync(full, 'utf8');
-            const before = html;
+            const before = fs.readFileSync(full, 'utf8');
             // The voice player needs the speechSynthesis stand-in loaded ahead of it (src/tts.js).
-            if (html.includes('/read/js/voice.js') && !html.includes('/tts.js')) {
-                html = html.replace(/<script[^>]*src="\/read\/js\/voice\.js"/, m => '<script src="/tts.js"></script>\n' + m);
-            }
             // Fragments inserted with innerHTML (reader/*-pm-fragment.html) have no </body>; a
             // script tag inside them would never execute, so skipping them loses nothing.
             // A real <script src>, not the bare file name: a comment that merely mentions
             // native-bridge.js (dg-node aa537fa, login/index.html) made this skip the sign-in page,
             // so on iOS "Sign in with Apple/Google" ran the site's popup flow inside the WebView and
             // silently did nothing (dg-apps#43, build 442).
-            if (!/<script[^>]*src="\/native-bridge\.js"/.test(html) && html.includes('</body>')) {
-                html = html.replace('</body>', tag + '\n</body>');
-            }
+            const html = pageEdits.bridgeTags(before);
             if (html === before) continue;
             fs.writeFileSync(full, html, 'utf8');
             patched++;
@@ -986,13 +979,6 @@ function injectBridgeIntoPages() {
 // the page keeps clear of them with the safe-area insets (env(), and Capacitor's injected --safe-area-inset-* for a WebView whose env() stays 0). Not index.html (done in build-page.js) and not
 // settings/ (it clears the bars itself, and is also loaded inside a frame).
 function coverViewportInSubpages() {
-    // Any viewport meta without viewport-fit gets it; a page with no viewport meta at all gets the usual mobile one.
-    const META = /<meta\s+name=["']viewport["']\s+content=["']([^"']*)["']\s*\/?>/i;
-    const COVER = '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">';
-    // The html element is moved down by the status bar's height (margin, not padding: an absolutely positioned bar at top:0
-    // is placed against html's box, so it moves with it). native-bridge.js does the same for a page whose markup took this
-    // style out of reach, and moves position:fixed bars (a margin does not move those).
-    const STYLE = '<style id="dg-edge">html{position:relative;margin-top:max(env(safe-area-inset-top,0px),var(--safe-area-inset-top,0px))}</style>';
     let patched = 0;
     const walk = (dir, top) => {
         for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -1003,13 +989,8 @@ function coverViewportInSubpages() {
                 continue;
             }
             if (!entry.name.endsWith('.html') || (top && entry.name === 'index.html')) continue;
-            let html = fs.readFileSync(full, 'utf8');
-            if (!/<(html|body|head)[\s>]/i.test(html)) continue;     // a fragment (inserted with innerHTML), not a page
-            const m = META.exec(html);
-            if (m && /viewport-fit\s*=\s*cover/.test(m[1])) continue; // already done
-            if (m) html = html.replace(META, '<meta name="viewport" content="' + m[1].replace(/\s*,?\s*$/, '') + ', viewport-fit=cover">');
-            else html = /<head[^>]*>/i.test(html) ? html.replace(/<head[^>]*>/i, (h) => h + '\n' + COVER) : COVER + '\n' + html;
-            html = /<\/head>/i.test(html) ? html.replace(/<\/head>/i, STYLE + '\n</head>') : html.replace(/<body[^>]*>/i, (b) => STYLE + '\n' + b);
+            const before = fs.readFileSync(full, 'utf8'), html = pageEdits.coverSubViewport(before);
+            if (html === before) continue;
             fs.writeFileSync(full, html, 'utf8');
             patched++;
         }
@@ -1047,8 +1028,15 @@ function writeAppVersion() {
 // the site's page has an id this one lacks (a script could be reaching for it). `commit`/`commitTime` are the dg-node commit
 // this bundle was built from: the updater takes nothing from a site whose signed list is not newer than that.
 function writeSiteManifest() {
-    const crypto = require('crypto');
-    const files = [], hashes = {};
+    const sha256 = (buf) => require('crypto').createHash('sha256').update(buf).digest('hex');
+    // The site sends dg-node's own scripts minified and signs those bytes (dg-node core/min-js.js). The raw file's hash here never
+    // matched them: every fresh install took some fifty unchanged scripts again and announced an update.
+    const { MIN_JS_DIRS, servedBytes } = require(f('core/min-js.js'));
+    const siteHash = (rel) => {
+        const dir = MIN_JS_DIRS[path.posix.dirname(rel)], src = dir && f(path.join(dir, path.posix.basename(rel)));
+        return src && fs.existsSync(src) ? sha256(servedBytes(src)) : null;
+    };
+    const files = [], hashes = {}, own = [];   // own: in the app but not a copy of the site's file, so never taken from the site
     const bundled = new Set(['/assets/js/settings.js', '/assets/js/dg-text-router.js', '/assets/js/randPlaceholder.js']);   // buildScriptBundles' sources
     (function walk(dir) {
         for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -1058,13 +1046,17 @@ function writeSiteManifest() {
             // json too (menus, links, lists: the site's data, owner 2026-11-12 «отвязать от сборок») and /nodejs/res (the search page's
             // own scripts, styles and data); only byte-for-byte copies count, so generated files stay out by the hash check below
             // /offline too: the offline layer's scripts as dg-node has them (the app's own platform.js is not a copy, so it stays out)
-            if (!/^\/(read|reader|assets|nodejs\/res|offline|spa)\//.test(rel) || !/\.(js|css|svg|png|webp|woff2?|json|html)$/.test(rel)) continue;   // html: only files the build left as they are (the Pātimokkha fragments...), the hash check below
-            const sha = crypto.createHash('sha256').update(fs.readFileSync(abs)).digest('hex');
-            if (copiedHash.get(abs) !== sha || bundled.has(rel)) continue;
-            files.push(rel); hashes[rel] = sha;
+            if (!/\.(js|css|svg|png|webp|woff2?|json|html)$/.test(rel)) continue;
+            if (!/^\/(read|reader|assets|nodejs\/res|offline|spa)\//.test(rel)) { own.push(rel); continue; }   // html: only files the build left as they are (the Pātimokkha fragments...), the hash check below
+            const sha = sha256(fs.readFileSync(abs));
+            if (copiedHash.get(abs) !== sha || bundled.has(rel)) { own.push(rel); continue; }
+            files.push(rel); hashes[rel] = siteHash(rel) || sha;
         }
     })(WWW);
     files.sort();
+    // The sources the app makes its pages and bundles from (native-bridge.js SITE_CONFIG.pages): what is in the bundle was made of these
+    for (const rel of [...bundled, '/nodejs/res/js/home.js']) { const h = siteHash(rel); if (h) hashes[rel] = h; }
+    for (const [key, file] of Object.entries(require(f('core/app-page-sources.js')))) hashes['/app-src/' + key] = sha256(fs.readFileSync(f(file)));
     const html = fs.readFileSync(path.join(WWW, 'index.html'), 'utf8');
     const ids = [...new Set([...html.matchAll(/\sid="([^"]+)"/g)].map(m => m[1]))].sort();
     let commit = '', commitTime = 0;
@@ -1072,12 +1064,11 @@ function writeSiteManifest() {
         [commit, commitTime] = require('child_process').execFileSync('git', ['-C', NODEJS_ROOT, 'log', '-1', '--format=%H %ct'], { encoding: 'utf8' }).trim().split(' ');
         commitTime = Number(commitTime) || 0;
     } catch (e) { console.warn('  site-manifest.json: no git commit for ' + NODEJS_ROOT + ' (the build time stands in)'); }
-    fs.writeFileSync(path.join(WWW, 'site-manifest.json'), JSON.stringify({ build: appStamp(), commit, commitTime, built: new Date().toISOString(), files, hashes, ids }) + '\n');
+    fs.writeFileSync(path.join(WWW, 'site-manifest.json'), JSON.stringify({ build: appStamp(), commit, commitTime, built: new Date().toISOString(), files, own, hashes, ids }) + '\n');
     return files.length;
 }
 
 function main() {
-    requireNodeRoot();
     const args = parseArgs();
     fs.mkdirSync(WWW, { recursive: true });
     // ORDER IS LOAD-BEARING: legacy first (whole trees, svg icons, reader images), then the

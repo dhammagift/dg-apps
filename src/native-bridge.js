@@ -28,6 +28,9 @@
 })();
 
 (function () {
+    // A sign-in comes back in an address (dhammagift://auth?id_token=…, #dg_google=…&state=…): the token is never written down
+    function maskToken(text) { return String(text || '').replace(/((?:id_token|dg_google|dg_apple)=)[^&\s'"<>]+/g, '$1…'); }
+
     // iOS zooms the page in when a field with text under 16px gets focus, and leaves it zoomed: the
     // Settings page (15px selects and inputs) then sat wider than the phone and slid sideways (owner,
     // 2026-10-04). maximum-scale=1 stops that automatic zoom; iOS still lets the reader pinch-zoom.
@@ -92,7 +95,7 @@
             return '/' + out.join('/');
         }
         // URLs inside a message keep their path but not their query (?q=…, ?langs=…).
-        function scrub(text) { return text.replace(/(\/[^\s'"()<>?]*)\?[^\s'"()<>]+/g, '$1?…'); }
+        function scrub(text) { return maskToken(text).replace(/(\/[^\s'"()<>?]*)\?[^\s'"()<>]+/g, '$1?…'); }
         function report(kind, msg, where) {
             msg = scrub(String(msg || '')).slice(0, 800);
             var key = kind + '|' + msg;
@@ -215,6 +218,12 @@
         // iOS and every put() would throw "Request url is not HTTP/HTTPS".
         function key(src) { return origin + src; }
 
+        // The page runs these files as scripts, and nobody signs them (unlike what site-updater.js takes): kept only when the file
+        // is what it should be, `var name = <pure JSON>` or JSON, so nothing in it can act.
+        function dataOnly(text) {
+            JSON.parse(text.replace(/^\s*(?:var \w+\s*=)?/, '').replace(/;\s*$/, ''));
+        }
+
         // Resolves to the newest Response available: the site's when it changed, else the cached one.
         function fromSite(cache, src, cached) {
             if (checked[src] || navigator.onLine === false) {
@@ -233,7 +242,7 @@
                 }
                 var etag = res.headers.get('etag');
                 if (cached && etag && cached.headers.get('etag') === etag) return cached;
-                return cache.put(key(src), res.clone()).then(function () { return res; });
+                return res.clone().text().then(dataOnly).then(function () { return cache.put(key(src), res.clone()); }).then(function () { return res; });
             }).catch(function (e) {
                 checked[src] = false;
                 console.warn('[dg-dict] fetch failed for ' + origin + src + ': ' + (e && e.message) + ' (onLine=' + navigator.onLine + ')');
@@ -506,17 +515,20 @@
             // "arrived and mapped to nothing" is a test nobody can act on.
             try {
                 var seen = JSON.parse(localStorage.getItem('dg.deeplink.seen') || '[]');
-                seen.push((event && event.url) || '');
+                seen.push(maskToken(event && event.url));
                 localStorage.setItem('dg.deeplink.seen', JSON.stringify(seen.slice(-10)));
             } catch (e) { /* private mode */ }
             var target = window.dgDeepLinkToLocalUrl(event && event.url);
             if (!target) return;
             // Capacitor retains the event until a listener consumes it, so the page the mapping just
             // opened is handed the SAME url again — navigating again would be a reload loop.
-            var stamp = ((event && event.url) || '') + '|' + target;
+            // The stamp counts for a moment only: a shortcut to Memo or Settings leaves this page before the clean-up above, and a
+            // second tap of it later in the same run did nothing.
+            var stamp = maskToken(event && event.url), now = Date.now();
             try {
-                if (sessionStorage.getItem(HANDLED_KEY) === stamp) return;
-                sessionStorage.setItem(HANDLED_KEY, stamp);
+                var last = (sessionStorage.getItem(HANDLED_KEY) || '').split(' ');
+                if (last[1] === stamp && now - last[0] < 10000) return;
+                sessionStorage.setItem(HANDLED_KEY, now + ' ' + stamp);
             } catch (e) { /* private mode: worst case one extra navigation */ }
             // location.href, not location.replace(): .replace() also REPLACES the current history
             // entry, so wherever the reader was reading was simply gone, with nothing a back-swipe
@@ -886,6 +898,10 @@
         // A Custom Tab only shows web pages. An app link (the lookup popup's dttp://, goldendict://,
         // dpd://, mdict:// dictionaries, mailto:) is an Android intent: a plain navigation hands it
         // to Capacitor, which launches it.
+        // Never a script, a file or another app's intent: a link in a text must not reach those.
+        var scheme = '';
+        try { scheme = new URL(url, location.href).protocol; } catch (e) { return; }
+        if (/^(javascript|data|file|content|intent):$/.test(scheme)) { console.warn('[dg-link] refused: ' + scheme); return; }
         if (!/^https?:/i.test(url)) { window.location.href = url; return; }
         if (Browser) Browser.open({ url: url });
         else window.location.href = url; // plain-browser fallback (local dev/testing, no Capacitor runtime)
@@ -949,9 +965,9 @@
         if (ext) { openExternal(ext); return true; }
         var dirIndex = bundledIndexFor(url);
         if (dirIndex) { location.href = dirIndex; return true; }
-        var pm = /^\/(ru\/)?(bi)?pm\.php$/.exec(new URL(url, location.href).pathname);
-        if (pm) url = '/toc/' + (pm[2] ? 'bipm' : 'pm');
         try {
+            var pm = /^\/(ru\/)?(bi)?pm\.php$/.exec(new URL(url, location.href).pathname);
+            if (pm) url = '/toc/' + (pm[2] ? 'bipm' : 'pm');
             var u = new URL(url, location.href);
             // A real file (a bundled page such as /assets/common/history.html or
             // /settings/index.html) is an ordinary navigation: the file exists, Capacitor serves
@@ -1066,7 +1082,7 @@
     // the site's (smoothScroll.js resumeLastPlace, with Settings' «При запуске открывать»). Home when left on home.
     (function keepPlace() {
         function save() {
-            if (!/^https?:$/.test(location.protocol) || /^\/(ru\/)?(login|settings)\//.test(location.pathname)) return;
+            if (!/^(https?|capacitor):$/.test(location.protocol) || /^\/(ru\/)?(login|settings)\//.test(location.pathname)) return;
             var home = /^\/(ru\/?)?$/.test(location.pathname) && !/[?&]q=/.test(location.search) && !location.hash;
             try { localStorage.setItem('dgLastRoute', JSON.stringify({ route: home ? '' : location.pathname + location.search + location.hash, at: Date.now() })); } catch (e) { /* private mode */ }
         }
@@ -1082,7 +1098,9 @@
             var u = new URL(url, location.href);
             if (u.origin !== location.origin) return null;
             var dir = u.pathname.replace(/^\/ru\//, '/').replace(/\/?$/, '/');
-            return BUNDLED_DIRS.indexOf(dir) !== -1 ? dir + 'index.html' + u.search + u.hash : null;
+            if (BUNDLED_DIRS.indexOf(dir) === -1) return null;
+            var ru = /^\/ru\/(memo|login)\b/.test(u.pathname) ? '/ru' : '';   // both have a Russian copy: the page's language is in its path
+            return ru + dir + 'index.html' + u.search + u.hash;
         } catch (e) { return null; }
     }
 
@@ -1116,8 +1134,8 @@
             }
             // By pathname, not the raw href: the reading-mode menus build absolute
             // https://localhost/read/ links, which a regex on the raw href never matched.
-            var mapped = onlineUrlFor(href);
-            var u = new URL(href, location.href);
+            var mapped = onlineUrlFor(href), u;
+            try { u = new URL(href, location.href); } catch (err) { return; }   // not an address ("http://[bad")
             if (mapped && u.origin === location.origin) {
                 e.preventDefault();
                 openExternal(mapped);
@@ -1613,26 +1631,27 @@
             localStorage.setItem(RATE_SHOWN_AT, String(Date.now()));
         } catch (e) { /* private mode */ }
         var t = ratePromptCopy(isRu());
+        function esc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;'); }   // the words come from app-texts.json
         var style = document.createElement('style');
         style.textContent = RATE_PROMPT_CSS;
         document.head.appendChild(style);
 
         var figs = t.figs.map(function (f) {
             return '<div class="dgr-fig">'
-                + '<dt>' + f[0] + '</dt><dd>' + f[1] + '</dd></div>';
+                + '<dt>' + esc(f[0]) + '</dt><dd>' + esc(f[1]) + '</dd></div>';
         }).join('');
         var overlay = document.createElement('div');
         overlay.id = 'dgrAsk';
         overlay.innerHTML =
             '<div class="dgr-sheet" role="alertdialog" aria-modal="true" aria-labelledby="dgrTitle">'
-            + '<div class="dgr-eyebrow">' + t.eyebrow + '</div>'
+            + '<div class="dgr-eyebrow">' + esc(t.eyebrow) + '</div>'
             + '<div class="dgr-stars" aria-hidden="true">★★★★★</div>'
-            + '<p class="dgr-title" id="dgrTitle">' + t.title + '</p>'
-            + '<p class="dgr-body">' + t.body + '</p>'
+            + '<p class="dgr-title" id="dgrTitle">' + esc(t.title) + '</p>'
+            + '<p class="dgr-body">' + esc(t.body) + '</p>'
             + '<dl class="dgr-figs">' + figs + '</dl>'
             + '<div class="dgr-actions">'
-            + '<button type="button" class="dgr-ghost">' + (showing === 2 ? t.laterLast : t.later) + '</button>'
-            + '<a class="dgr-primary" href="' + rateUsUrl() + '" target="_top" rel="noopener">' + t.go + '</a>'
+            + '<button type="button" class="dgr-ghost">' + esc(showing === 2 ? t.laterLast : t.later) + '</button>'
+            + '<a class="dgr-primary" href="' + esc(rateUsUrl()) + '" target="_top" rel="noopener">' + esc(t.go) + '</a>'
             + '</div></div>';
         document.body.appendChild(overlay);
         requestAnimationFrame(function () { overlay.classList.add('show'); });

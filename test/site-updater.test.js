@@ -18,10 +18,10 @@ function signed(list, key = KEY.privateKey) {
     return { signed: text, sig: nodeCrypto.sign('sha256', Buffer.from(text), { key, dsaEncoding: 'ieee-p1363' }).toString('base64') };
 }
 
-function page({ ls = {}, ss = {}, plugin, fetchFn, config = {}, readyState = 'complete' }) {
+function page({ ls = {}, ss = {}, plugin, fetchFn, config = {}, readyState = 'complete', version, reloads = [] }) {
     const timers = [], docListeners = {};
-    const win = { __DG_APP_VERSION__: ls.dgAppVersion || '1.0.1', crypto: nodeCrypto.webcrypto, addEventListener() {},
-        location: { hostname: '127.0.0.1' }, __dgSiteKey: PUB };   // the updater's test hook: this file's key in place of the site's
+    const win = { __DG_APP_VERSION__: version || ls.dgAppVersion || '1.0.1', crypto: nodeCrypto.webcrypto, addEventListener() {},
+        location: { hostname: '127.0.0.1', reload: () => reloads.push(1) }, __dgSiteKey: PUB };   // the updater's test hook: this file's key in place of the site's
     const localStorage = { setItem: (k, v) => { ls[k] = String(v); }, removeItem: (k) => { delete ls[k]; }, getItem: (k) => (k in ls ? ls[k] : null) };
     const sessionStorage = { setItem: (k, v) => { ss[k] = String(v); }, removeItem: (k) => { delete ss[k]; }, getItem: (k) => (k in ss ? ss[k] : null) };
     const document = { readyState, visibilityState: 'visible', getElementById: () => null, addEventListener: (t, f) => { (docListeners[t] = docListeners[t] || []).push(f); } };
@@ -44,25 +44,26 @@ function dgPlugin(log, { failPut = 0 } = {}) {
     };
 }
 
-async function check({ siteFiles, list, env, bundleCommit = 'b0', bundleTime = 1000, gateOpen = true, failPath, plugin, manual, force = true, twice = false, ls = { dgAppVersion: '1.0.1' }, pages }) {
+async function check({ siteFiles, list, env, bundleCommit = 'b0', bundleTime = 1000, gateOpen = true, failPath, plugin, manual, force = true, twice = false, ls = { dgAppVersion: '1.0.1' }, pages, own, bundleHashes, listStatus, version, reloads }) {
     const log = [];
     const bundleFiles = { '/read/js/voice.js': 'old voice', '/read/css/voice.css': 'same css' };
     const site = siteFiles || { '/read/js/voice.js': 'new voice', '/read/css/voice.css': 'same css' };
     const hashes = {};
     for (const [p, t] of Object.entries(site)) hashes[p] = sha(t);
     const theList = list || { origin: ORIGIN, commit: 'c2', commitTime: 2000, contains: ['c2', 'c1', 'b0'], hashes };
-    const bundle = { files: Object.keys(bundleFiles), hashes: Object.fromEntries(Object.entries(bundleFiles).map(([p, t]) => [p, sha(t)])), ids: ['a'] };
+    const bundle = { files: Object.keys(bundleFiles), hashes: Object.fromEntries(Object.entries(bundleFiles).map(([p, t]) => [p, sha(t)])), ids: ['a'], own };
+    Object.assign(bundle.hashes, bundleHashes);
     if (bundleCommit) bundle.commit = bundleCommit; else bundle.built = new Date(bundleTime * 1000).toISOString();
     const fetchFn = async (url) => {
         log.push('fetch ' + url.replace(ORIGIN, ''));
         if (url === '/site-manifest.json') return { ok: true, json: async () => bundle };
-        if (url === ORIGIN + '/app-site-manifest.json') return env === null ? { ok: false, status: 404 } : { ok: true, json: async () => env || signed(theList) };
+        if (url === ORIGIN + '/app-site-manifest.json') return listStatus ? { ok: false, status: listStatus } : env === null ? { ok: false, status: 404 } : { ok: true, json: async () => env || signed(theList) };
         const p = url.replace(ORIGIN, '');
         if (p === failPath) throw new Error('offline');
         const served = (failPath === 'tamper:' + p) ? 'tampered' : site[p];
         return { ok: true, status: 200, arrayBuffer: async () => new Uint8Array(Buffer.from(served)).buffer };
     };
-    const pg = page({ ls, plugin: plugin ? plugin(log) : dgPlugin(log), fetchFn, config: { manual, gate: async () => gateOpen, pages } });
+    const pg = page({ ls, plugin: plugin ? plugin(log) : dgPlugin(log), fetchFn, config: { manual, gate: async () => gateOpen, pages }, version, reloads });
     const [res, res2] = await Promise.all([pg.update(force), twice ? pg.update(true) : null]);
     return { res, res2, log, ls: pg.ls, pg };
 }
@@ -213,6 +214,48 @@ async function check({ siteFiles, list, env, bundleCommit = 'b0', bundleTime = 1
             await new Promise((res) => setImmediate(res));
             assert.ok(!r.log.includes('apply'), 'nothing stored: nothing to apply');
         } finally { Date.now = now; }
+    }
+    // The review of 2026-12-14
+    {
+        const src = '/app-src/search/index.html';
+        const files = { '/read/js/voice.js': 'new voice', '/read/css/voice.css': 'same css', [src]: '<script src="/assets/js/new.js?v=2"></script><script src="/assets/js/home-bundle.js"></script><!-- <script src="/assets/js/off.js"></script> --><script>x="/assets/js/huge.js"</script>',
+            '/assets/js/new.js': 'N', '/assets/js/home-bundle.js': 'the site\'s', '/assets/js/off.js': 'O', '/assets/js/huge.js': 'H' };
+        const pages = [{ path: '/index.html', source: src, make: (h) => h }];
+        // a page source that did not come, or came with other bytes: a failed round, not the site's scripts under the old page
+        for (const failPath of [src, 'tamper:' + src]) {
+            r = await check({ siteFiles: files, pages, failPath });
+            assert.ok(!r.log.some((l) => l.startsWith('put')) && r.res.state === 'failed' && !r.ls.dgSiteCheckedAt, failPath + ': all or nothing: ' + r.log);
+        }
+        // a new file the page loads comes with it; the app's own bundle, a commented tag and a path in a script do not
+        r = await check({ siteFiles: files, pages, own: ['/assets/js/home-bundle.js'] });
+        assert.deepStrictEqual(r.log.filter((l) => l.startsWith('put /assets')), ['put /assets/js/new.js'], 'the new file comes with the page: ' + r.log);
+        // a fresh install whose page was made from this very source does not take it again
+        r = await check({ siteFiles: files, pages, bundleHashes: { [src]: sha(files[src]) } });
+        assert.ok(!r.log.some((l) => l.includes('/app-src/')), 'the bundle was made from this source: ' + r.log);
+        // an older list with a good signature
+        r = await check({ ls: { dgAppVersion: '1.0.1', dgSiteTime: '3000' } });
+        assert.ok(!r.log.some((l) => l.startsWith('put')) && r.res.state === 'current', 'older than what was taken last: nothing');
+        r = await check({});
+        assert.strictEqual(r.ls.dgSiteTime, '2000', 'the time of the taken list is kept');
+        r = await check({ listStatus: 503 });
+        assert.ok(r.res.state === 'failed' && !r.ls.dgSiteCheckedAt, 'a restarting site is asked again');
+        r = await check({ listStatus: 404 });
+        assert.ok(r.ls.dgSiteCheckedAt, 'no list at all: not asked again for a while');
+        // a plugin that writes the live files: the next page already runs on them
+        r = await check({ plugin: (log) => ({ put: async (o) => { log.push('put ' + o.path); }, clear: async () => {} }) });
+        assert.strictEqual(r.ls.dgSiteFresh, '1');
+        // a new version of the app: the check waits for the drop; the page reloads only when the older version's files were there
+        for (const left of [[], ['/x.js']]) {
+            const reloads = [];
+            r = await check({ version: '1.0.2', reloads, ls: { dgAppVersion: '1.0.1', dgSiteHashes: '{"/read/js/voice.js":"old"}' },
+                plugin: (log) => Object.assign(dgPlugin(log), { list: async () => ({ files: left }), clear: () => new Promise((ok) => setTimeout(() => { log.push('clear'); ok(); }, 20)) }) });
+            assert.ok(r.log[0] === 'clear' && r.log.includes('commit') && r.ls.dgSiteHashes && r.ls.dgAppVersion === '1.0.2', 'cleared, then checked: ' + r.log);
+            assert.strictEqual(reloads.length, left.length);
+        }
+        const reloads = [];
+        page({ ls: { dgSiteFresh: '1', dgSiteBoots: '2', dgAppVersion: '1.0.1' }, plugin: dgPlugin([]), fetchFn: noFetch, readyState: 'loading', reloads });
+        await new Promise((res) => setImmediate(res));
+        assert.strictEqual(reloads.length, 1, 'the third start that did not work reloads on the bundle');
     }
     console.log('site-updater: all checks passed');
 })().catch((e) => { console.error(e); process.exit(1); });

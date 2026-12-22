@@ -146,21 +146,25 @@ function makeBundle(out, parts) {
 }
 
 // Sub-pages (Settings, Memo): the build's edits of every bundled page, one file at a time (build-assets.js calls these too).
+// Memo and sign-in have a /ru/ copy in the bundle, Settings does not. A query or a hash after the directory is kept.
 function linkDirs(html) {
-    var out = html;
-    ['memo', 'settings', 'login'].forEach(function (d) { out = out.split('href="/' + d + '/"').join('href="/' + d + '/index.html"'); });
-    return out;
+    return html.replace(/href=(["'])\/((?:ru\/)?(?:memo|login)|settings)\/(?=["'?#])/g, 'href=$1/$2/index.html');
 }
+// The page's own closing tag: the last one (a script or a comment above may name it), in any case.
+var LAST_BODY = /<\/body>(?![\s\S]*<\/body>)/i;
 function bridgeTags(html) {
     if (html.includes('/read/js/voice.js') && !html.includes('/tts.js')) {
         html = html.replace(/<script[^>]*src="\/read\/js\/voice\.js"/, function (m) { return '<script src="/tts.js"></script>\n' + m; });
     }
-    if (!/<script[^>]*src="\/native-bridge\.js"/.test(html) && html.includes('</body>')) html = html.replace('</body>', '<script src="/native-bridge.js"></script>\n</body>');
+    if (!/<script[^>]*src="\/native-bridge\.js"/.test(html)) html = html.replace(LAST_BODY, '<script src="/native-bridge.js"></script>\n</body>');
     return html;
 }
 function coverSubViewport(html) {
-    var META = /<meta\s+name=["']viewport["']\s+content=["']([^"']*)["']\s*\/?>/i;
+    var META = /<meta\b(?=[^>]*\sname=["']viewport["'])[^>]*?\scontent=["']([^"']*)["'][^>]*>/i;   // name and content in either order
     var COVER = '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">';
+    // The html element is moved down by the status bar's height (margin, not padding: an absolutely positioned bar at top:0
+    // is placed against html's box, so it moves with it). native-bridge.js does the same for a page whose markup took this
+    // style out of reach, and moves position:fixed bars (a margin does not move those).
     var STYLE = '<style id="dg-edge">html{position:relative;margin-top:max(env(safe-area-inset-top,0px),var(--safe-area-inset-top,0px))}</style>';
     if (!/<(html|body|head)[\s>]/i.test(html)) return html;     // a fragment (inserted with innerHTML), not a page
     var m = META.exec(html);
@@ -174,7 +178,7 @@ function pinchTag(html) {
     return html.replace(/<\/body>(?![\s\S]*<\/body>)/, '<script src="/assets/js/pinch-size-demo.js" defer></script>\n</body>');
 }
 function pullRefreshTag(html) {
-    return html.includes('/pull-refresh.js') ? html : html.replace('</body>', '<script src="/pull-refresh.js"></script>\n</body>');
+    return html.includes('/pull-refresh.js') ? html : html.replace(LAST_BODY, '<script src="/pull-refresh.js"></script>\n</body>');
 }
 function injectNativeBridge(html) {
     const tag = '<script src="/native-bridge.js"></script>\n';

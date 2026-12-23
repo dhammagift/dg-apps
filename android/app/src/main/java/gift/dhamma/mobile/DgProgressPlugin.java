@@ -73,7 +73,8 @@ public class DgProgressPlugin extends Plugin {
 
     @PermissionCallback
     private void afterPermission(PluginCall call) {
-        post(call);
+        // Answered when the download is already over: posting now would start the service again, "Downloading" with nobody to end it.
+        if (DgDownloadService.foreground) post(call); else call.resolve();
     }
 
     private void post(PluginCall call) {
@@ -190,7 +191,9 @@ public class DgProgressPlugin extends Plugin {
         } catch (Exception e) {
             // Nothing to cancel is not a problem.
         }
-        try {
+        // Not while the native download runs: it ends its own service, and stopping it from here cancels the transfer. The page asks
+        // for this by itself (native-bridge.js, no progress of its own for 3 minutes) after a reload in the middle of a download.
+        if (!DgDownloadService.running) try {
             getContext().stopService(new Intent(getContext(), DgDownloadService.class));
         } catch (Exception e) {
             // Already stopped.

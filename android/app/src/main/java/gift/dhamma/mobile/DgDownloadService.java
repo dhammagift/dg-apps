@@ -241,12 +241,14 @@ public class DgDownloadService extends Service {
                 }
                 attempt = 0;
             } catch (java.io.IOException e) {
+                stopIfDiskFull(e);
                 // A drop of the connection is not the end: wait and continue from where the file stops.
                 if (++attempt > 40) throw e;
                 try { Thread.sleep(Math.min(30000, 2000L * attempt)); } catch (InterruptedException ie) { throw new Exception("cancelled"); }
             } finally { if (c != null) c.disconnect(); }
         }
-        if (part.length() != total) throw new Exception("the downloaded file has the wrong size");
+        // too long: dropped, or every later start finds the same file and stops here again
+        if (part.length() != total) { part.delete(); partBuild.delete(); throw new Exception("the downloaded file has the wrong size"); }
         if (!sha.isEmpty()) {
             // The manifest's sha256 is the one of the UNPACKED database (bytes), not of the archive: hash what the archive unpacks to.
             MessageDigest md = MessageDigest.getInstance("SHA-256");
@@ -283,6 +285,7 @@ public class DgDownloadService extends Service {
             if (parent != null && !parent.isDirectory()) parent.mkdirs();
             if (!(target.isFile() && size > 0 && target.length() == size)) {
                 target.delete();
+                if (size <= 0) part.delete();   // no size to tell a whole leftover from half of one: from the start
                 int attempt = 0;
                 while (size <= 0 || part.length() < size) {
                     if (cancelled) { part.delete(); throw new Exception("cancelled"); }
@@ -317,6 +320,7 @@ public class DgDownloadService extends Service {
                         attempt = 0;
                         if (size <= 0) break;   // no size published: one whole response is the file
                     } catch (java.io.IOException e) {
+                        stopIfDiskFull(e);
                         if (++attempt > 40) throw e;
                         try { Thread.sleep(Math.min(30000, 2000L * attempt)); } catch (InterruptedException ie) { throw new Exception("cancelled"); }
                     } finally { if (c != null) c.disconnect(); }
@@ -335,6 +339,11 @@ public class DgDownloadService extends Service {
         }
         lastLoaded = total; lastTotal = total;
         for (Listener l : listeners) l.onProgress(total, total);
+    }
+
+    // A full disk does not get better by waiting: retried like a dropped connection, the bar stood still for a quarter of an hour.
+    private static void stopIfDiskFull(java.io.IOException e) throws Exception {
+        if (String.valueOf(e.getMessage()).contains("ENOSPC")) throw new Exception("no space left on the device");
     }
 
     private void acquireLocks() {

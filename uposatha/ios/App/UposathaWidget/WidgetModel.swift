@@ -589,7 +589,19 @@ struct WSnap {
         let base = data.today?.moon ?? chosen?.phase ?? 0.5
         var gone = 0.0
         if let g = data.generatedAt.flatMap({ WTime.parseISO($0) }) { gone = t.timeIntervalSince(g) / (29.530588853 * 86400) }
-        self.moonNow = WPlan.norm(base + gone)
+        var moon = WPlan.norm(base + gone)
+        // Between the two middays around now, as Android's WidgetModel: the mean speed alone is up to a day off after a week or two (the
+        // moon's orbit is not a circle), and a widget lives a month on one set of data.
+        if let m = data.moons, let from = WTime.dayNumber(m.from) {
+            let x = data.localSeconds(at: t) / 86400 - 0.5 - Double(from)
+            let j = Int(x.rounded(.down))
+            if j >= 0, j + 1 < m.phase.count {
+                let a = m.phase[j]
+                let b = m.phase[j + 1] < a ? m.phase[j + 1] + 1 : m.phase[j + 1]
+                moon = WPlan.norm(a + (b - a) * (x - Double(j)))
+            }
+        }
+        self.moonNow = moon
     }
 
     var south: Bool { data.south }

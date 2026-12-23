@@ -116,6 +116,8 @@
         P.addListener('media', function (e) {
             var f = handlers[e && e.action];
             // the details as the Media Session API gives them: seekto carries seekTime (s) - a drag on the notification's bar
+            // Stop is the plugin's own button (the notification, a headset); voice.js registers no handler for it, so it did nothing.
+            if (typeof f !== 'function' && e && e.action === 'stop') { var x = document.querySelector('.close-tts-btn'); if (x) x.click(); return; }
             if (typeof f === 'function') f(e && e.action === 'seekto' ? { action: 'seekto', seekTime: +e.seekTime || 0 } : { action: e && e.action });
         });
         try {

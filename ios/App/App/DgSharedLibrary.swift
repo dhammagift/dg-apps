@@ -53,7 +53,9 @@ enum DgLibrary {
     static var archiveURL: URL { directory().appendingPathComponent(archiveName) }
     // The old single library (builds before packs).
     static var singlePresent: Bool { FileManager.default.fileExists(atPath: dbURL.path) }
-    static var isPresent: Bool { singlePresent || !packFiles().isEmpty }
+    // A library is there when its main pack is (root-ms, db-worker.js mainId): the packs arrive one by one, and a download cut off after
+    // a translation but before the main pack was reported as a library that cannot be opened - and was never continued.
+    static var isPresent: Bool { singlePresent || packFiles().contains { $0.hasPrefix("root-ms.") } }
 
     static func packsDirectory() -> URL {
         let dir = directory().appendingPathComponent("packs", isDirectory: true)

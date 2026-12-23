@@ -168,6 +168,8 @@ public class DgDownloadPlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDownloadDe
     private var packTotal: Int64 = 0
     private var packWaiting: [CAPPluginCall] = []
     private var packError: Error?
+    private var justInstalled: Set<String> = []      // installQueue: packs checked and put in place since the last start asked
+    private var preparing = false                    // main thread: startPacks is still finding out what to download
     private var installing = 0                       // main thread: packs being checked and unpacked
     private static let installQueue = DispatchQueue(label: "gift.dhamma.mobile.packs.install")
     private static var packPlanURL: URL { DgLibrary.packsDirectory().appendingPathComponent("pending.json") }
@@ -194,7 +196,7 @@ public class DgDownloadPlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDownloadDe
             plan.append(PackFile(url: url.absoluteString, name: name, sha256: f["sha256"] as? String ?? "",
                                  bytes: (f["bytes"] as? NSNumber)?.int64Value ?? 0))
         }
-        let set = plan
+        let asked = plan
         DispatchQueue.main.async {
             // A second start while a set is running - or still being set up: packTasks fills only in getAllTasks' callback
             // below - joins it (a reload, a relaunch, two presses: the page's own call and the consent sheet's Download
@@ -204,12 +206,22 @@ public class DgDownloadPlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDownloadDe
                 return
             }
             self.packWaiting = [call]
-            self.packError = nil
-            self.packWritten = [:]
-            self.packTotal = set.reduce(0) { $0 + $1.bytes }
-            try? JSONEncoder().encode(set).write(to: Self.packPlanURL, options: .atomic)
-            self.session.getAllTasks { tasks in
+            self.preparing = true
+            // Packs that finished while the app was not running are being unpacked right now (seconds): waited for, and what is in
+            // place then is not downloaded a second time - the page asked before they were. Only those, and only once: any other
+            // file already there is asked for because the page could not use it.
+            Self.installQueue.async {
+              let dir = DgLibrary.packsDirectory()
+              let set = asked.filter { !self.justInstalled.contains($0.name) || !FileManager.default.fileExists(atPath: dir.appendingPathComponent($0.name).path) }
+              self.justInstalled = []
+              self.session.getAllTasks { tasks in
                 DispatchQueue.main.async {
+                    guard self.packWaiting.first === call else { return }   // cancelled meanwhile, or cancelled and started again
+                    self.preparing = false
+                    self.packError = nil
+                    self.packWritten = [:]
+                    self.packTotal = set.reduce(0) { $0 + $1.bytes }
+                    try? JSONEncoder().encode(set).write(to: Self.packPlanURL, options: .atomic)
                     let running = tasks.compactMap { $0 as? URLSessionDownloadTask }
                         .filter { $0.state == .running || $0.state == .suspended }
                     // a transfer an earlier run left that this set does not need (another build, the single library)
@@ -224,8 +236,9 @@ public class DgDownloadPlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDownloadDe
                             t.resume()
                         }
                     }
-                    if self.packTasks.isEmpty { self.finishPacks() } else { self.watch() }
+                    if self.packTasks.isEmpty { self.settlePacks() } else { self.watch() }
                 }
+              }
             }
         }
     }
@@ -268,10 +281,14 @@ public class DgDownloadPlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDownloadDe
         }
         let tmp = dir.appendingPathComponent(entry.name + ".tmp")
         try? fm.removeItem(at: tmp)
-        try Self.gunzip(location, to: tmp, progress: { _ in }, output: { _ in })
+        do { try Self.gunzip(location, to: tmp, progress: { _ in }, output: { _ in }) } catch {
+            try? fm.removeItem(at: tmp)   // up to 290 MB that nothing else would take away from a full disk
+            throw error
+        }
         let target = dir.appendingPathComponent(entry.name)
         try? fm.removeItem(at: target)
         try fm.moveItem(at: tmp, to: target)
+        justInstalled.insert(entry.name)
     }
 
     private static func sha256(of url: URL) throws -> String {
@@ -286,8 +303,15 @@ public class DgDownloadPlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDownloadDe
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
+    // main thread. Only a set somebody waits for is finished: packs that arrived while the app was not running are installed at its
+    // launch, before the page has asked, and finishing there removed the plan the rest of them are recognised by.
+    private func settlePacks() {
+        if packTasks.isEmpty && installing == 0 && !preparing && !packWaiting.isEmpty { finishPacks() }
+    }
+
     // main thread
     private func finishPacks() {
+        Self.installQueue.async { self.justInstalled = [] }   // told to the page now: asked for again, they are downloaded again
         watchdog?.cancel()
         watchdog = nil
         let calls = packWaiting
@@ -415,7 +439,7 @@ public class DgDownloadPlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDownloadDe
             let produced = bufferSize - stream.pointee.dst_size
             if produced > 0 {
                 let piece = Data(bytesNoCopy: out, count: produced, deallocator: .none)
-                output.write(piece)
+                try output.write(contentsOf: piece)   // write(_:) raises an exception Swift cannot catch when the disk is full: the app died
                 emit(piece)
             }
             progress(consumed)
@@ -435,7 +459,8 @@ public class DgDownloadPlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDownloadDe
             // unpacking to ~290 MB run on their own queue, and the set is done when they are (finishPacks waits).
             let held = DgLibrary.packsDirectory().appendingPathComponent(entry.name + ".download")
             do {
-                if let http = downloadTask.response as? HTTPURLResponse, http.statusCode != 200 {
+                // 206: the system went on after a break of the network by itself (Range); the file is whole, and its checksum is checked.
+                if let http = downloadTask.response as? HTTPURLResponse, http.statusCode != 200 && http.statusCode != 206 {
                     throw DgSqlError("HTTP \(http.statusCode) for \(entry.name)")
                 }
                 try? FileManager.default.removeItem(at: held)
@@ -452,11 +477,13 @@ public class DgDownloadPlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDownloadDe
                 DispatchQueue.main.async {
                     if let failure = failure { self.packError = self.packError ?? failure }
                     self.installing -= 1
-                    if self.packTasks.isEmpty && self.installing == 0 { self.finishPacks() }
+                    self.settlePacks()
                 }
             }
             return
         }
+        // A pack whose plan is gone (the download was cancelled as it finished): dropped. Unpacked below, it became dg.db, "the library".
+        guard downloadTask.originalRequest?.url?.lastPathComponent == DgLibrary.archiveName else { return }
         // Called before didCompleteWithError, and the temporary file is deleted the moment this
         // returns — so the move happens here, synchronously; and so does the unpacking, which the
         // system's background time for a finished transfer covers. If it does not, the archive is
@@ -498,7 +525,7 @@ public class DgDownloadPlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDownloadDe
         DispatchQueue.main.async {
             if self.packTasks.removeValue(forKey: task.taskIdentifier) != nil {
                 if let error = error { self.packError = self.packError ?? error }
-                if self.packTasks.isEmpty && self.installing == 0 { self.finishPacks() }
+                self.settlePacks()
                 return
             }
             // A cancelled transfer reports here after the next one may have started: it must not settle that one.
@@ -513,6 +540,7 @@ public class DgDownloadPlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDownloadDe
     public func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
         guard let handler = Self.backgroundCompletionHandler else { return }
         Self.backgroundCompletionHandler = nil
-        DispatchQueue.main.async { handler() }
+        // After the packs that have just arrived are unpacked: "back to sleep" before that stopped the app in the middle of it.
+        Self.installQueue.async { DispatchQueue.main.async { handler() } }
     }
 }

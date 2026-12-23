@@ -11,6 +11,7 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.media.AudioManager;
 import android.os.Build;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
@@ -83,12 +84,19 @@ public class DgTtsPlugin extends Plugin implements TextToSpeech.OnInitListener {
     // Asked at most once per process. Android stops showing the dialog after two refusals anyway,
     // and a reader who said no should not be asked again every time they press play.
     private boolean askedNotifications;
+    // The page's last word. The permission dialog's answer comes late: the reading may have been paused or ended meanwhile.
+    private volatile String state = "none";
+    // The engine has named its voices since it was (re)started: only then "no voices" means that it has gone.
+    private boolean namesVoices;
     // null while nothing is posted; otherwise the state the posted notification was drawn for.
     private Boolean showing;
 
     private final BroadcastReceiver buttons = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
             String a = intent.getAction();
+            // Headphones out: the reading would go on through the loudspeaker. Only while it plays: the page's "pause" is its
+            // play/pause button.
+            if (AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(a)) { if (Boolean.TRUE.equals(showing)) action("pause"); return; }
             if (a != null && a.startsWith(ACTION_PREFIX)) action(a.substring(ACTION_PREFIX.length()));
         }
     };
@@ -97,7 +105,13 @@ public class DgTtsPlugin extends Plugin implements TextToSpeech.OnInitListener {
     public void load() {
         IntentFilter filter = new IntentFilter();
         for (String a : new String[] { "play", "pause", "stop" }) filter.addAction(ACTION_PREFIX + a);
+        filter.addAction(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
         ContextCompat.registerReceiver(getContext(), buttons, filter, ContextCompat.RECEIVER_NOT_EXPORTED);
+        startEngine();
+    }
+
+    private void startEngine() {
+        ready = null;
         tts = new TextToSpeech(getContext(), this);
         tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
             @Override public void onStart(String id) { }
@@ -111,8 +125,9 @@ public class DgTtsPlugin extends Plugin implements TextToSpeech.OnInitListener {
     public void onInit(int status) {
         synchronized (waiting) {
             ready = status == TextToSpeech.SUCCESS;
-            for (Runnable r : waiting) r.run();
+            List<Runnable> due = new ArrayList<>(waiting);   // a run may wait again (the engine restarted, see speakNow)
             waiting.clear();
+            for (Runnable r : due) r.run();
         }
     }
 
@@ -135,32 +150,44 @@ public class DgTtsPlugin extends Plugin implements TextToSpeech.OnInitListener {
 
     @PluginMethod
     public void speak(PluginCall call) {
-        whenReady(call, () -> {
-            String id = call.getString("id", "");
-            String voiceName = call.getString("voice");
-            String lang = call.getString("lang");
-            Voice chosen = null;
-            Set<Voice> voices = tts.getVoices();
-            if (voiceName != null && voices != null) {
-                for (Voice v : voices) if (v.getName().equals(voiceName)) chosen = v;
+        whenReady(call, () -> speakNow(call, true));
+    }
+
+    private void speakNow(PluginCall call, boolean mayRestart) {
+        String id = call.getString("id", "");
+        String voiceName = call.getString("voice");
+        String lang = call.getString("lang");
+        Voice chosen = null;
+        Set<Voice> voices = tts.getVoices();
+        // null = no engine behind this object any more: the store updated it (or it was stopped) while the app was open, and
+        // TextToSpeech then refuses every call until the app is started again. A new one, once.
+        if (voices != null) namesVoices = true;
+        if (voices == null && mayRestart && namesVoices) {
+            namesVoices = false;
+            tts.shutdown();
+            startEngine();
+            whenReady(call, () -> speakNow(call, false));
+            return;
+        }
+        if (voiceName != null && voices != null) {
+            for (Voice v : voices) if (v.getName().equals(voiceName)) chosen = v;
+        }
+        if (chosen != null) {
+            tts.setVoice(chosen);
+        } else if (lang != null && !lang.isEmpty()) {
+            int r = tts.setLanguage(Locale.forLanguageTag(lang));
+            // A rejection is what lets the player fall back to another language (pi-dev -> sa-IN -> ...).
+            if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED) {
+                call.reject("language not supported: " + lang);
+                return;
             }
-            if (chosen != null) {
-                tts.setVoice(chosen);
-            } else if (lang != null && !lang.isEmpty()) {
-                int r = tts.setLanguage(Locale.forLanguageTag(lang));
-                // A rejection is what lets the player fall back to another language (pi-dev -> sa-IN -> ...).
-                if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED) {
-                    call.reject("language not supported: " + lang);
-                    return;
-                }
-            }
-            tts.setSpeechRate(call.getDouble("rate", 1.0).floatValue());
-            if (tts.speak(call.getString("text", ""), TextToSpeech.QUEUE_FLUSH, null, id) == TextToSpeech.SUCCESS) {
-                call.resolve();
-            } else {
-                call.reject("speak failed");
-            }
-        });
+        }
+        tts.setSpeechRate(call.getDouble("rate", 1.0).floatValue());
+        if (tts.speak(call.getString("text", ""), TextToSpeech.QUEUE_FLUSH, null, id) == TextToSpeech.SUCCESS) {
+            call.resolve();
+        } else {
+            call.reject("speak failed");
+        }
     }
 
     @PluginMethod
@@ -246,7 +273,8 @@ public class DgTtsPlugin extends Plugin implements TextToSpeech.OnInitListener {
     public void setPlaybackState(PluginCall call) {
         // The one honest moment to ask: the reader has just started a reading, and the permission
         // buys them the controls for it. Asking at launch would be a dialog about nothing.
-        if (!"none".equals(call.getString("state", "none")) && needsNotificationPermission()) {
+        state = call.getString("state", "none");
+        if (!"none".equals(state) && needsNotificationPermission()) {
             askedNotifications = true;
             requestPermissionForAlias("notifications", call, "afterNotificationPermission");
             return;
@@ -269,7 +297,6 @@ public class DgTtsPlugin extends Plugin implements TextToSpeech.OnInitListener {
     }
 
     private void applyPlaybackState(PluginCall call) {
-        String state = call.getString("state", "none");
         getActivity().runOnUiThread(() -> {
             if ("none".equals(state)) { teardown(); return; }
             boolean playing = "playing".equals(state);

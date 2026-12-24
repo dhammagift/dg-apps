@@ -112,6 +112,8 @@
     // read on the device. The UI test sends the app to the background while this step is on.
     function voices() {
         var get = function (k) { return localStorage.getItem(k) || ''; }, seen = 0, m;
+        var warn = console.warn;
+        console.warn = function () { var t = [].map.call(arguments, String).join(' '); if (/dg-voice/.test(t)) step(t.slice(0, 200)); return warn.apply(console, arguments); };
         var watch = setInterval(function () { if (/"p":0\.\d/.test(get('dg_voice_queue'))) seen++; }, 500);
         return import('/read/js/voice-offline.js').then(function (mod) {
             m = mod;

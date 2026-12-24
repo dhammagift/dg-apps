@@ -70,8 +70,9 @@ jobs:
       - name: The packs self-test on a simulator first
         run: |
           set -o pipefail
+          xcrun simctl list devices available | head -40   # wakes the simulator service: the Intel image had no iPhone 17 for xcodebuild
           xcodebuild -project ios/App/App.xcodeproj -scheme App -configuration Debug -sdk iphonesimulator \
-            -destination 'platform=iOS Simulator,name=iPhone 17' -derivedDataPath ios/SimData CODE_SIGNING_ALLOWED=NO \
+            -destination 'generic/platform=iOS Simulator' ARCHS="$(uname -m)" -derivedDataPath ios/SimData CODE_SIGNING_ALLOWED=NO \
             build 2>&1 | tail -5
           UDID=$(xcrun simctl list devices available | grep -F "iPhone 17 (" | tail -1 | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/')
           xcrun simctl boot "$UDID" 2>/dev/null || true

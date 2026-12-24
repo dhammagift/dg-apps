@@ -116,7 +116,7 @@ public class DgSitePlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "restart", returnType: CAPPluginReturnPromise)
     ]
 
-    private static let maxBytes = 8 * 1024 * 1024
+    private static let maxBytes = 32 * 1024 * 1024
 
     override public func load() {
         DgSiteStore.dropOlderVersions()

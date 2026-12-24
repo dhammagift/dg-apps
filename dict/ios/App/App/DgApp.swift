@@ -527,7 +527,7 @@ public class DgSitePlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "clear", returnType: CAPPluginReturnPromise)
     ]
 
-    private static let maxBytes = 8 * 1024 * 1024
+    private static let maxBytes = 32 * 1024 * 1024
 
     @objc func put(_ call: CAPPluginCall) {
         guard let path = call.getString("path"), let text = call.getString("data"),

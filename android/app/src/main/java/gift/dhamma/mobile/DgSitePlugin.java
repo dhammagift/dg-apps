@@ -48,7 +48,7 @@ import java.util.Map;
 @CapacitorPlugin(name = "DgSite")
 public class DgSitePlugin extends Plugin {
 
-    private static final long MAX_BYTES = 8L * 1024 * 1024;
+    private static final long MAX_BYTES = 32L * 1024 * 1024;   // the list itself is signed: only a guard against nonsense
 
     static File root(Context context) {
         return new File(context.getFilesDir(), "site");

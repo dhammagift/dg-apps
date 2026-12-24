@@ -106,6 +106,8 @@ function capacitorStub() {
             await page.evaluate(() => window.__back({ canGoBack: false }));
             check('Back on the first tab leaves the app', await page.evaluate(() => window.__calls.exit), 1);
             // The tab-change view transition must not touch any other transition (the theme reveal ghosted the page once): the names exist only while a tab changes.
+            // the change itself takes 280 ms: on a slow runner it is still going here, so wait for its end (names left for good still fail)
+            await page.waitForFunction(() => !document.documentElement.hasAttribute('data-vt'), null, { timeout: 5000 }).catch(() => {});
             check('no view-transition names while idle', await page.evaluate(() => [getComputedStyle(document.querySelector('main.page')).viewTransitionName, getComputedStyle(document.querySelector('.appnav')).viewTransitionName]), ['none', 'none']);
             await page.screenshot({ path: path.join(SHOTS, 'launch-upo-home-light.png') });
             await ctx.close();

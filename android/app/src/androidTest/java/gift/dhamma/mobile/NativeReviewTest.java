@@ -120,4 +120,49 @@ public class NativeReviewTest {
         }
         assertTrue("failed: " + failed, failed.isEmpty());
     }
+
+    /** What the voices' directory holds, in bytes. */
+    private static long voiceBytes(ActivityScenario<MainActivity> s) {
+        AtomicReference<Long> sum = new AtomicReference<>(0L);
+        s.onActivity(a -> {
+            java.io.File[] files = DgDownloadService.dirOf(a, "voices").listFiles();
+            if (files != null) for (java.io.File f : files) sum.set(sum.get() + f.length());
+        });
+        return sum.get();
+    }
+
+    /** Waits until `expr` is true in the page. */
+    private static boolean until(ActivityScenario<MainActivity> s, String expr, long ms) throws InterruptedException {
+        for (long end = System.currentTimeMillis() + ms; System.currentTimeMillis() < end; Thread.sleep(500)) {
+            if ("true".equals(js(s, "!!(" + expr + ")"))) return true;
+        }
+        return false;
+    }
+
+    /** An offline voice (2026-12-24): downloaded by the native service, the page reloaded in the middle of it, then it speaks with no network. ~80 MB. */
+    @Test
+    public void offlineVoice() throws Exception {
+        final String module = "import('/read/js/voice-offline.js').then(function(m){return ";
+        try (ActivityScenario<MainActivity> s = ActivityScenario.launch(MainActivity.class)) {
+            Thread.sleep(15000);
+            js(s, "localStorage.setItem('dg.app.downloadDeclined','1');1");
+            check("voice-ability", "true".equals(js(s, "typeof Capacitor.Plugins.DgDownload.voice==='function'")), "the plugin offers voice()");
+            promise(s, module + "m.enqueue('pratham','Pratham')})", 20000);
+            boolean moving = until(s, "/\"p\":0\\.[1-6]/.test(localStorage.dg_voice_queue)", 180000);
+            long before = voiceBytes(s);
+            check("voice-native", moving && before > 1000000 && DgDownloadService.running, "in the service: " + DgDownloadService.running + ", its files " + before + " bytes, queue " + js(s, "localStorage.dg_voice_queue"));
+            js(s, "location.reload();1");
+            Thread.sleep(10000);
+            long after = voiceBytes(s);
+            boolean stored = until(s, "/pratham/.test(localStorage.dg_voice_offline)&&!localStorage.dg_voice_queue", 420000);
+            check("voice-after-reload", stored, "before the reload " + before + " bytes, 10 s after it " + after + " (0 = already stored), queue " + js(s, "localStorage.dg_voice_queue"));
+            Thread.sleep(3000);
+            check("voice-nothing-left", voiceBytes(s) == 0 && !DgDownloadService.running, voiceBytes(s) + " bytes in the voices' directory, the service runs: " + DgDownloadService.running);
+            String spoke = promise(s, module + "(window.fetch=function(){return Promise.reject(new Error('no network'))},m.speak('Katama\u00f1ca bhikkhave dukkha\u1e41',1,'pratham'))}"
+                    + ").then(function(b){if(atob(b.slice(0,8)).slice(0,4)!=='RIFF'||b.length<20000)throw new Error('no sound: '+b.length)})", 90000);
+            check("voice-speaks-offline", "ok".equals(spoke), spoke);
+            promise(s, module + "m.remove('pratham')})", 20000);
+        }
+        assertTrue("failed: " + failed, failed.isEmpty());
+    }
 }

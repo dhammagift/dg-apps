@@ -46,6 +46,7 @@ public class DgDownloadService extends Service {
     static final String EXTRA_NOTIFICATION = "notification";
     static final int NOTIFICATION_ID = DgProgressPlugin.NOTIFICATION_ID;
     static final int DONE_NOTIFICATION_ID = NOTIFICATION_ID + 1;
+    static final int VOICE_NOTIFICATION_ID = NOTIFICATION_ID + 2;
 
     // The native download (owner: "загрузка в бекграунде замораживается ... это не настоящий foreground"). A WebView's
     // JavaScript and workers are frozen once the app is not visible, so the transfer itself runs HERE, on a service
@@ -56,20 +57,68 @@ public class DgDownloadService extends Service {
     static final String EXTRA_BASE = "base";
     static final String EXTRA_FRESH = "fresh";
     static final String EXTRA_FILES = "files";
+    static final String EXTRA_ID = "id";       // a voice's id; the library has none
+    static final String EXTRA_TEXT = "text";   // a voice's words for the notification, in the page's language
+    static final String EXTRA_DONE = "done";
     static final String LIBRARY_DIR = "dg-library";
+    static final String VOICES_DIR = "dg-voices";
     static final String MANIFEST = "db-manifest.json";
 
     interface Listener {
-        void onProgress(long loaded, long total);
-        void onFinished(String error);   // null = the archive and its manifest are in place
+        void onProgress(String id, long loaded, long total);
+        void onFinished(String id, String error);   // null = the files are in place
     }
     static final CopyOnWriteArrayList<Listener> listeners = new CopyOnWriteArrayList<>();
-    static volatile boolean running = false;
-    static volatile String currentFiles = "";   // the pack list of the transfer under way ("" = the single archive)
-    static volatile boolean cancelled = false;
-    static volatile long lastLoaded = 0, lastTotal = 0;
-    static volatile boolean transferred = false;   // bytes really crossed the network in this run (not an archive already in place)
+    // One queue for the library and the offline voices (dg-node read/js/voice-offline.js): one after another, so that all that was
+    // asked for arrives while the page sleeps. Its first job is the one under way; guarded by itself.
+    static final class Job {
+        final String id, base, files, text, done;   // id: "" = the library
+        final boolean fresh;
+        volatile boolean cancelled;                 // by the reader: what is here goes too
+        volatile boolean stopped;                   // by the system: the rest is fetched another time
+        volatile boolean transferred;               // bytes really crossed the network (not files already in place)
+        Job(String id, String base, boolean fresh, String files, String text, String done) {
+            this.id = id == null ? "" : id; this.base = base; this.fresh = fresh; this.files = files == null ? "" : files;
+            this.text = text; this.done = done;
+        }
+        void check() throws Exception {
+            if (cancelled) throw new Exception("cancelled");
+            if (stopped) throw new Exception("stopped by the system");
+        }
+    }
+    static final java.util.ArrayList<Job> queue = new java.util.ArrayList<>();
+    static volatile boolean running = false;       // the queue is not empty
+    static volatile long pagePosted = 0;           // when DgProgressPlugin last wrote the notification (the page unpacks a library)
     static volatile boolean foreground = false;    // the service holds the foreground slot (DgProgressPlugin then only notifies)
+    private int lastStart = 0;
+
+    /** The library's pack list on its way or in the queue ("" = the single archive); null = the library is not in it. */
+    static String libraryFiles() {
+        synchronized (queue) { for (Job j : queue) if (j.id.isEmpty() && !j.cancelled) return j.files; }
+        return null;
+    }
+
+    /** Takes a job off the queue, and says so at once: asked for again while the one under way is still ending, it is a new job. */
+    static void cancel(String id) {
+        boolean any = false;
+        synchronized (queue) {
+            for (int i = queue.size() - 1; i >= 0; i--) {
+                Job j = queue.get(i);
+                if (!j.id.equals(id) || j.cancelled) continue;
+                any = j.cancelled = true;
+                if (i > 0) queue.remove(i);
+            }
+        }
+        if (any) for (Listener l : listeners) l.onFinished(id, "cancelled");
+    }
+
+    /** Where a job's files land: the library's directory, or the voices' (nothing in it is ever taken for a library). */
+    static File dirOf(android.content.Context context, String id) {
+        if (id.isEmpty()) return libraryDir(context);
+        File dir = new File(context.getFilesDir(), VOICES_DIR);
+        if (!dir.isDirectory()) dir.mkdirs();
+        return dir;
+    }
 
     static File libraryDir(android.content.Context context) {
         File dir = new File(context.getFilesDir(), LIBRARY_DIR);
@@ -83,9 +132,11 @@ public class DgDownloadService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_DOWNLOAD.equals(intent.getAction())) {
-            startDownload(intent.getStringExtra(EXTRA_BASE), intent.getBooleanExtra(EXTRA_FRESH, false), intent.getStringExtra(EXTRA_FILES));
+            startDownload(new Job(intent.getStringExtra(EXTRA_ID), intent.getStringExtra(EXTRA_BASE), intent.getBooleanExtra(EXTRA_FRESH, false),
+                    intent.getStringExtra(EXTRA_FILES), intent.getStringExtra(EXTRA_TEXT), intent.getStringExtra(EXTRA_DONE)), startId);
             return START_NOT_STICKY;
         }
+        synchronized (queue) { lastStart = startId; }
         Notification notification = null;
         if (intent != null && Build.VERSION.SDK_INT >= 33) {
             notification = intent.getParcelableExtra(EXTRA_NOTIFICATION, Notification.class);
@@ -118,60 +169,86 @@ public class DgDownloadService extends Service {
     }
 
 
-    private void startDownload(final String base, final boolean fresh, final String files) {
-        final Notification first = DgProgressPlugin.buildNotification(this, "Dhamma.gift", "Downloading the offline library", -1);
-        try {
-            if (Build.VERSION.SDK_INT >= 29) startForeground(NOTIFICATION_ID, first, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
-            else startForeground(NOTIFICATION_ID, first);
-            acquireLocks();
-            foreground = true;
-        } catch (Exception e) {
-            finish("could not start the foreground service: " + e.getMessage());
-            return;
-        }
-        if (running) return;   // a second start joins the running transfer
-        running = true;
-        currentFiles = files == null ? "" : files;
-        cancelled = false;
-        transferred = false;
-        new Thread(new Runnable() {
-            @Override public void run() {
-                String error = null;
-                try {
-                    if (files != null && !files.isEmpty()) downloadFiles(base, new org.json.JSONArray(files));
-                    else download(base, fresh);
-                }
-                catch (Exception e) { error = String.valueOf(e.getMessage() != null ? e.getMessage() : e); }
-                running = false;
-                finish(error);
+    private static String words(Job job) { return job.text == null ? "Downloading the offline library" : job.text; }
+
+    private void startDownload(final Job job, int startId) {
+        String refused = null;
+        // In one piece with the end of the queue below: a job that comes as the last one ends must find the service up.
+        synchronized (queue) {
+            lastStart = startId;
+            try {
+                Notification first = DgProgressPlugin.buildNotification(this, "Dhamma.gift", words(queue.isEmpty() ? job : queue.get(0)), -1);
+                if (Build.VERSION.SDK_INT >= 29) startForeground(NOTIFICATION_ID, first, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+                else startForeground(NOTIFICATION_ID, first);
+                acquireLocks();
+                foreground = true;
+            } catch (Exception e) {
+                refused = "could not start the foreground service: " + e.getMessage();
+                if (queue.isEmpty()) stopSelf(lastStart);
             }
-        }, "dg-library-download").start();
+            if (refused == null) {
+                for (Job j : queue) if (j.id.equals(job.id) && !j.cancelled) return;   // asked for again (a reload): joins
+                queue.add(job);
+                running = true;
+                if (queue.size() == 1) new Thread(new Runnable() { @Override public void run() { work(); } }, "dg-library-download").start();
+            }
+        }
+        if (refused != null) for (Listener l : listeners) l.onFinished(job.id, refused);
     }
 
-    private void finish(String error) {
-        for (Listener l : listeners) l.onFinished(error);
-        try {
-            stopForeground(true);
-            NotificationManagerCompat.from(this).cancel(NOTIFICATION_ID);
-            // Always a last word: the reader may be anywhere but in the app (the page cannot say it - it is frozen).
-            boolean cancelledByUser = "cancelled".equals(error);
-            if (!cancelledByUser && (error != null || transferred)) {
-                String text = error == null
-                        ? "The library is downloaded. Open the app to finish."
-                        : "The download stopped (" + error + "). Open the app to continue.";
-                Notification done = new androidx.core.app.NotificationCompat.Builder(this, "dg_download_v2")
-                        .setSmallIcon(R.drawable.ic_tile)
-                        .setContentTitle("Dhamma.gift")
-                        .setContentText(text)
-                        .setContentIntent(android.app.PendingIntent.getActivity(this, 0,
-                                new Intent(this, MainActivity.class).setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP),
-                                android.app.PendingIntent.FLAG_UPDATE_CURRENT | android.app.PendingIntent.FLAG_IMMUTABLE))
-                        .setPriority(androidx.core.app.NotificationCompat.PRIORITY_DEFAULT)
-                        .setAutoCancel(true).build();
-                NotificationManagerCompat.from(this).notify(DONE_NOTIFICATION_ID, done);
+    private void work() {
+        for (boolean more = true; more; ) {
+            Job job;
+            synchronized (queue) { job = queue.get(0); }
+            String error = null;
+            try {
+                if (job.files.isEmpty()) download(job);
+                else downloadFiles(job, new org.json.JSONArray(job.files));
             }
+            catch (Exception e) { error = String.valueOf(e.getMessage() != null ? e.getMessage() : e); }
+            synchronized (queue) {
+                queue.remove(job);
+                more = running = !queue.isEmpty();
+                if (!more) try {
+                    foreground = false;
+                    stopForeground(true);
+                    NotificationManagerCompat.from(this).cancel(NOTIFICATION_ID);
+                } catch (Exception e) { /* already gone */ } finally { stopSelf(lastStart); }
+            }
+            if (job.cancelled) continue;   // said when it was cancelled
+            for (Listener l : listeners) l.onFinished(job.id, error);
+            lastWord(job, error);
+        }
+    }
+
+    // Always a last word: the reader may be anywhere but in the app (the page cannot say it - it is frozen).
+    private void lastWord(Job job, String error) {
+        if (error == null && !job.transferred) return;
+        try {
+            String text = error == null
+                    ? (job.done == null ? "The library is downloaded. Open the app to finish." : job.done)
+                    : (job.text == null ? "The download stopped (" : job.text + ": stopped (") + error + "). Open the app to continue.";
+            Notification done = new androidx.core.app.NotificationCompat.Builder(this, "dg_download_v2")
+                    .setSmallIcon(R.drawable.ic_tile)
+                    .setContentTitle("Dhamma.gift")
+                    .setContentText(text)
+                    .setContentIntent(android.app.PendingIntent.getActivity(this, 0,
+                            new Intent(this, MainActivity.class).setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP),
+                            android.app.PendingIntent.FLAG_UPDATE_CURRENT | android.app.PendingIntent.FLAG_IMMUTABLE))
+                    .setPriority(androidx.core.app.NotificationCompat.PRIORITY_DEFAULT)
+                    .setAutoCancel(true).build();
+            NotificationManagerCompat.from(this).notify(job.id.isEmpty() ? DONE_NOTIFICATION_ID : VOICE_NOTIFICATION_ID, done);
         } catch (Exception e) { /* no notification permission: the page still gets the result */ }
-        stopSelf();
+    }
+
+    private void progress(Job job, long loaded, long total) {
+        int percent = (int) Math.min(100, loaded * 100 / total);
+        String text = words(job) + " \u2014 " + percent + "% (" + (loaded / 1048576) + " of " + (total / 1048576) + " MB)";
+        // not over the page's own words: a library just downloaded is being unpacked while a voice comes
+        if (System.currentTimeMillis() - pagePosted > 3000) try {
+            NotificationManagerCompat.from(this).notify(NOTIFICATION_ID, DgProgressPlugin.buildNotification(this, "Dhamma.gift", text, percent));
+        } catch (Exception e) { /* no permission */ }
+        for (Listener l : listeners) l.onProgress(job.id, loaded, total);
     }
 
     private static String readAll(InputStream in) throws Exception {
@@ -181,7 +258,8 @@ public class DgDownloadService extends Service {
         return out.toString("UTF-8");
     }
 
-    private void download(String base, boolean fresh) throws Exception {
+    private void download(Job job) throws Exception {
+        final String base = job.base;
         File dir = libraryDir(this);
         HttpURLConnection mc = (HttpURLConnection) new URL(base + "/" + MANIFEST).openConnection();
         mc.setConnectTimeout(20000); mc.setReadTimeout(30000); mc.setUseCaches(false);
@@ -197,9 +275,8 @@ public class DgDownloadService extends Service {
         File localManifest = new File(dir, MANIFEST);
 
         // Already here (the same build, complete): nothing to fetch.
-        if (!fresh && archive.isFile() && archive.length() == total && localManifest.isFile()
+        if (!job.fresh && archive.isFile() && archive.length() == total && localManifest.isFile()
                 && manifestText.trim().equals(readAll(new FileInputStream(localManifest)).trim())) {
-            lastLoaded = total; lastTotal = total;
             return;
         }
         archive.delete();
@@ -213,7 +290,8 @@ public class DgDownloadService extends Service {
         int attempt = 0;
         long lastNotify = 0;
         while (part.length() < total) {
-            if (cancelled) { part.delete(); partBuild.delete(); throw new Exception("cancelled"); }
+            if (job.cancelled) { part.delete(); partBuild.delete(); }
+            job.check();
             long have = part.length();
             HttpURLConnection c = null;
             try {
@@ -226,16 +304,12 @@ public class DgDownloadService extends Service {
                 try (InputStream in = c.getInputStream(); OutputStream out = new FileOutputStream(part, have > 0)) {
                     byte[] buf = new byte[65536]; int n; long loaded = have;
                     while ((n = in.read(buf)) > 0) {
-                        if (cancelled) throw new Exception("cancelled");
+                        job.check();
                         out.write(buf, 0, n); loaded += n;
                         long now = System.currentTimeMillis();
                         if (now - lastNotify > 700) {
                             lastNotify = now;
-                            lastLoaded = loaded; lastTotal = total;
-                            int percent = (int) Math.min(100, loaded * 100 / total);
-                            String text = "Downloading the offline library \u2014 " + percent + "% (" + (loaded / 1048576) + " of " + (total / 1048576) + " MB)";
-                            try { NotificationManagerCompat.from(this).notify(NOTIFICATION_ID, DgProgressPlugin.buildNotification(this, "Dhamma.gift", text, percent)); } catch (Exception e) { /* no permission */ }
-                            for (Listener l : listeners) l.onProgress(loaded, total);
+                            progress(job, loaded, total);
                         }
                     }
                 }
@@ -244,7 +318,7 @@ public class DgDownloadService extends Service {
                 stopIfDiskFull(e);
                 // A drop of the connection is not the end: wait and continue from where the file stops.
                 if (++attempt > 40) throw e;
-                try { Thread.sleep(Math.min(30000, 2000L * attempt)); } catch (InterruptedException ie) { throw new Exception("cancelled"); }
+                pause(job, Math.min(30000, 2000L * attempt));
             } finally { if (c != null) c.disconnect(); }
         }
         // too long: dropped, or every later start finds the same file and stops here again
@@ -262,15 +336,15 @@ public class DgDownloadService extends Service {
         if (!part.renameTo(archive)) throw new Exception("could not store the downloaded file");
         partBuild.delete();
         try (OutputStream os = new FileOutputStream(localManifest)) { os.write(manifestText.getBytes("UTF-8")); }
-        transferred = true;
-        lastLoaded = total; lastTotal = total;
-        for (Listener l : listeners) l.onProgress(total, total);
+        job.transferred = true;
+        for (Listener l : listeners) l.onProgress(job.id, total, total);
     }
 
     // Packs: each file of the list to <library dir>/<its relative path>, one after another, with the same resume, retries,
     // progress (over the sum of the list) and checks as the single archive - sha256 of the .gz file itself here.
-    private void downloadFiles(String base, org.json.JSONArray list) throws Exception {
-        File dir = libraryDir(this);
+    // A voice's files likewise, into the voices' directory; each names its servers itself (`urls`, tried in order).
+    private void downloadFiles(Job job, org.json.JSONArray list) throws Exception {
+        File dir = dirOf(this, job.id);
         long total = 0;
         for (int i = 0; i < list.length(); i++) total += list.getJSONObject(i).optLong("bytes", 0);
         long done = 0, lastNotify = 0;
@@ -286,34 +360,39 @@ public class DgDownloadService extends Service {
             if (!(target.isFile() && size > 0 && target.length() == size)) {
                 target.delete();
                 if (size <= 0) part.delete();   // no size to tell a whole leftover from half of one: from the start
-                int attempt = 0;
+                org.json.JSONArray urls = f.optJSONArray("urls");
+                java.util.Set<Integer> gone = new java.util.HashSet<>();
+                int attempt = 0, server = 0;
                 while (size <= 0 || part.length() < size) {
-                    if (cancelled) { part.delete(); throw new Exception("cancelled"); }
+                    if (job.cancelled) part.delete();
+                    job.check();
+                    // nothing to check it with, and the rest may come from another server: from the start
+                    if (urls != null && sha.isEmpty()) part.delete();
                     long have = part.length();
+                    int at = urls == null ? 0 : server % urls.length();
                     HttpURLConnection c = null;
                     try {
-                        c = (HttpURLConnection) new URL(base + "/" + rel).openConnection();
+                        c = (HttpURLConnection) new URL(urls == null ? job.base + "/" + rel : urls.getString(at)).openConnection();
                         c.setConnectTimeout(20000); c.setReadTimeout(30000); c.setUseCaches(false);
                         if (have > 0) c.setRequestProperty("Range", "bytes=" + have + "-");
                         int code = c.getResponseCode();
                         if (code == 200 && have > 0) { part.delete(); have = 0; }
                         // gone from the server (an old pack is removed a day after a new build): no use retrying for minutes
-                        else if (code == 404 || code == 403 || code == 410) throw new Exception("HTTP " + code + " for " + rel);
+                        else if (code == 404 || code == 403 || code == 410) {
+                            gone.add(at);
+                            if (urls == null || gone.size() >= urls.length()) throw new Exception("HTTP " + code + " for " + rel);
+                            throw new java.io.IOException("HTTP " + code);
+                        }
                         else if (code != 200 && code != 206) throw new java.io.IOException("HTTP " + code);
                         try (InputStream in = c.getInputStream(); OutputStream out = new FileOutputStream(part, have > 0)) {
                             byte[] buf = new byte[65536]; int n; long loaded = have;
                             while ((n = in.read(buf)) > 0) {
-                                if (cancelled) throw new Exception("cancelled");
-                                out.write(buf, 0, n); loaded += n; transferred = true;
+                                job.check();
+                                out.write(buf, 0, n); loaded += n; job.transferred = true;
                                 long now = System.currentTimeMillis();
                                 if (total > 0 && now - lastNotify > 700) {
                                     lastNotify = now;
-                                    long all = done + loaded;
-                                    lastLoaded = all; lastTotal = total;
-                                    int percent = (int) Math.min(100, all * 100 / total);
-                                    String text = "Downloading the offline library \u2014 " + percent + "% (" + (all / 1048576) + " of " + (total / 1048576) + " MB)";
-                                    try { NotificationManagerCompat.from(this).notify(NOTIFICATION_ID, DgProgressPlugin.buildNotification(this, "Dhamma.gift", text, percent)); } catch (Exception e) { /* no permission */ }
-                                    for (Listener l : listeners) l.onProgress(all, total);
+                                    progress(job, done + loaded, total);
                                 }
                             }
                         }
@@ -321,8 +400,10 @@ public class DgDownloadService extends Service {
                         if (size <= 0) break;   // no size published: one whole response is the file
                     } catch (java.io.IOException e) {
                         stopIfDiskFull(e);
+                        if (part.length() <= have || sha.isEmpty()) server++;   // the next one, unless this one was on the way
                         if (++attempt > 40) throw e;
-                        try { Thread.sleep(Math.min(30000, 2000L * attempt)); } catch (InterruptedException ie) { throw new Exception("cancelled"); }
+                        if (gone.contains(at)) continue;       // there is another server: no need to wait
+                        pause(job, Math.min(30000, 2000L * attempt));
                     } finally { if (c != null) c.disconnect(); }
                 }
                 // too long (a server answering a different file): dropped, so the next start fetches it afresh
@@ -337,8 +418,14 @@ public class DgDownloadService extends Service {
             }
             done += size > 0 ? size : target.length();
         }
-        lastLoaded = total; lastTotal = total;
-        for (Listener l : listeners) l.onProgress(total, total);
+        for (Listener l : listeners) l.onProgress(job.id, total, total);
+    }
+
+    // Before the next try; a cancelled job does not keep the queue behind it waiting
+    private static void pause(Job job, long ms) {
+        for (long end = System.currentTimeMillis() + ms; System.currentTimeMillis() < end && !job.cancelled && !job.stopped; ) {
+            try { Thread.sleep(200); } catch (InterruptedException e) { return; }
+        }
     }
 
     // A full disk does not get better by waiting: retried like a dropped connection, the bar stood still for a quarter of an hour.
@@ -383,7 +470,7 @@ public class DgDownloadService extends Service {
 
     @Override
     public void onDestroy() {
-        if (running) cancelled = true;   // stopped from outside (the page cancelled the download)
+        stopAll();   // ended from outside
         foreground = false;
         releaseLocks();
         super.onDestroy();
@@ -393,10 +480,15 @@ public class DgDownloadService extends Service {
     // must stop the service at once, or it is killed with an error. Only a very slow network gets here.
     @Override
     public void onTimeout(int startId, int fgsType) {
-        cancelled = true;
+        stopAll();
         foreground = false;
         stopForeground(true);
         stopSelf();
+    }
+
+    // The queue empties itself: every job says that it was stopped, and what it has got stays for the next time
+    private static void stopAll() {
+        synchronized (queue) { for (Job j : queue) j.stopped = true; }
     }
 
     @Nullable

@@ -93,6 +93,7 @@ public class DgProgressPlugin extends Plugin {
 
         Notification built = buildNotification(context, title, text, percent);
         try {
+            DgDownloadService.pagePosted = System.currentTimeMillis();
             NotificationManagerCompat.from(context).notify(NOTIFICATION_ID, built);
             // Claim the foreground slot with the same notification, so the WebView process is not
             // treated as idle while 509MB are still crossing the connection. The first progress event
@@ -161,8 +162,10 @@ public class DgProgressPlugin extends Plugin {
     public void finish(PluginCall call) {
         Context context = getContext();
         try {
-            NotificationManagerCompat.from(context).cancel(NOTIFICATION_ID);
-            context.stopService(new Intent(context, DgDownloadService.class));
+            if (!DgDownloadService.running) {   // a voice may be on its way behind the library, in the same service
+                NotificationManagerCompat.from(context).cancel(NOTIFICATION_ID);
+                context.stopService(new Intent(context, DgDownloadService.class));
+            }
             NotificationManager manager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
             if (manager != null) ensureChannel(manager);
             Intent open = new Intent(context, MainActivity.class);

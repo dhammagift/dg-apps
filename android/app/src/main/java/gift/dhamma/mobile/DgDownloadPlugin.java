@@ -4,18 +4,25 @@ import android.content.Context;
 import android.content.Intent;
 import android.os.Build;
 
+import androidx.core.app.NotificationManagerCompat;
+
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.File;
 import java.io.FileInputStream;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 /**
  * The offline library download, moved off the WebView (the Android twin of ios/.../DgDownloadPlugin.swift).
@@ -30,6 +37,10 @@ import java.util.List;
  *   start({base}[, fresh]) -> {path}   the directory holding db-manifest.json and the archive (dg.db.gz), once both are in
  *                                      place; "progress" events {loaded, total} meanwhile. A second start joins the running
  *                                      transfer. `fresh` ignores an archive of the same build already on disk.
+ *   voice({id, files, text, done}) -> {path}   an offline voice (dg-node read/js/voice-offline.js) through the same service and
+ *                                      its queue: `files` = JSON [{path, bytes, sha256, urls}], into the voices' directory;
+ *                                      "voice" events {id, loaded, total}. The page tells by this method that the app can do it.
+ *   voiceClear({keep})    -> ends every voice whose files are not all in `keep` (JSON names) and deletes the other files
  *   existing()            -> {path} | {path: null}
  *   cancel()              -> stops it and drops the partial file
  *   clear()               -> deletes the archive (the manifest stays: it is only a few hundred bytes)
@@ -40,56 +51,102 @@ import java.util.List;
 @CapacitorPlugin(name = "DgDownload")
 public class DgDownloadPlugin extends Plugin {
 
-    private final List<PluginCall> waiting = new ArrayList<>();
+    // What a job of the service (id: "" = the library, else a voice's) will answer when it ends
+    private final Map<String, List<PluginCall>> waiting = new HashMap<>();
 
     private final DgDownloadService.Listener listener = new DgDownloadService.Listener() {
-        @Override public void onProgress(long loaded, long total) {
+        @Override public void onProgress(String id, long loaded, long total) {
             JSObject data = new JSObject();
             data.put("loaded", loaded);
             data.put("total", total);
-            notifyListeners("progress", data);
+            if (!id.isEmpty()) data.put("id", id);
+            // a voice's own event: the page draws every "progress" as the library's card
+            notifyListeners(id.isEmpty() ? "progress" : "voice", data);
         }
-        @Override public void onFinished(String error) {
+        @Override public void onFinished(String id, String error) {
             List<PluginCall> calls;
-            synchronized (waiting) { calls = new ArrayList<>(waiting); waiting.clear(); }
-            for (PluginCall call : calls) {
+            synchronized (waiting) { calls = waiting.remove(id); }
+            if (calls != null) for (PluginCall call : calls) {
                 if (error == null) {
                     JSObject r = new JSObject();
-                    r.put("path", DgDownloadService.libraryDir(getContext()).getAbsolutePath());
+                    r.put("path", DgDownloadService.dirOf(getContext(), id).getAbsolutePath());
                     call.resolve(r);
                 } else call.reject("download failed: " + error);
             }
-            DgDownloadService.listeners.remove(this);
         }
     };
+
+    @Override
+    public void load() { DgDownloadService.listeners.add(listener); }
+
+    @Override
+    protected void handleOnDestroy() { DgDownloadService.listeners.remove(listener); }
 
     @PluginMethod
     public void start(PluginCall call) {
         String base = call.getString("base");
         if (base == null || base.isEmpty()) { call.reject("no base"); return; }
-        // A list of packs while another transfer runs would join it and get its files, not these (ultra's review): refused,
-        // and the page downloads them itself.
-        String files = call.getString("files", "");
-        // The same list (a reload while it runs: pull to refresh, the page coming back) joins it, as the single archive does.
-        if (files != null && !files.isEmpty() && DgDownloadService.running && !files.equals(DgDownloadService.currentFiles)) {
+        // A list of packs while another list is on its way would join it and get its files, not these (ultra's review): refused,
+        // and the page downloads them itself. The same list (a reload while it runs: pull to refresh, the page coming back)
+        // joins it, as the single archive does. Voices on the way are waited for.
+        String files = call.getString("files", ""), now = DgDownloadService.libraryFiles();
+        if (files != null && !files.isEmpty() && now != null && !files.equals(now)) {
             call.reject("a download is already running"); return;
         }
-        synchronized (waiting) { waiting.add(call); }
-        if (!DgDownloadService.listeners.contains(listener)) DgDownloadService.listeners.add(listener);
-        call.setKeepAlive(true);
-        Context context = getContext();
-        Intent intent = new Intent(context, DgDownloadService.class)
-                .setAction(DgDownloadService.ACTION_DOWNLOAD)
+        enqueue(call, "", new Intent()
                 .putExtra(DgDownloadService.EXTRA_BASE, base)
                 .putExtra(DgDownloadService.EXTRA_FRESH, Boolean.TRUE.equals(call.getBoolean("fresh", false)))
-                .putExtra(DgDownloadService.EXTRA_FILES, call.getString("files", ""));
+                .putExtra(DgDownloadService.EXTRA_FILES, files));
+    }
+
+    @PluginMethod
+    public void voice(PluginCall call) {
+        String id = call.getString("id", ""), files = call.getString("files", "");
+        if (id == null || id.isEmpty() || files == null || files.isEmpty()) { call.reject("no voice"); return; }
+        enqueue(call, id, new Intent()
+                .putExtra(DgDownloadService.EXTRA_ID, id)
+                .putExtra(DgDownloadService.EXTRA_FILES, files)
+                .putExtra(DgDownloadService.EXTRA_TEXT, call.getString("text"))
+                .putExtra(DgDownloadService.EXTRA_DONE, call.getString("done")));
+    }
+
+    private void enqueue(PluginCall call, String id, Intent intent) {
+        synchronized (waiting) {
+            if (!waiting.containsKey(id)) waiting.put(id, new ArrayList<PluginCall>());
+            waiting.get(id).add(call);
+        }
+        call.setKeepAlive(true);
+        Context context = getContext();
+        intent.setClass(context, DgDownloadService.class).setAction(DgDownloadService.ACTION_DOWNLOAD);
         try {
             if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent);
             else context.startService(intent);
         } catch (Exception e) {
-            synchronized (waiting) { waiting.remove(call); }
+            synchronized (waiting) { if (waiting.containsKey(id)) waiting.get(id).remove(call); }
             call.reject("could not start the download service: " + e.getMessage());
         }
+    }
+
+    @PluginMethod
+    public void voiceClear(PluginCall call) {
+        try {
+            Set<String> keep = new HashSet<>();
+            JSONArray names = new JSONArray(call.getString("keep", "[]"));
+            for (int i = 0; i < names.length(); i++) keep.add(names.getString(i));
+            List<String> drop = new ArrayList<>();
+            synchronized (DgDownloadService.queue) {
+                for (DgDownloadService.Job j : DgDownloadService.queue) {
+                    if (j.id.isEmpty()) continue;
+                    JSONArray files = new JSONArray(j.files);
+                    for (int i = 0; i < files.length(); i++) if (!keep.contains(files.getJSONObject(i).getString("path"))) { drop.add(j.id); break; }
+                }
+            }
+            for (String id : drop) DgDownloadService.cancel(id);
+            File[] files = DgDownloadService.dirOf(getContext(), "voices").listFiles();
+            if (files != null) for (File f : files) if (!keep.contains(f.getName().replaceFirst("\\.part$", ""))) f.delete();
+            NotificationManagerCompat.from(getContext()).cancel(DgDownloadService.VOICE_NOTIFICATION_ID);   // the page is here and has seen it
+            call.resolve();
+        } catch (Exception e) { call.reject(String.valueOf(e.getMessage())); }
     }
 
     @PluginMethod
@@ -119,7 +176,7 @@ public class DgDownloadPlugin extends Plugin {
 
     @PluginMethod
     public void cancel(PluginCall call) {
-        DgDownloadService.cancelled = true;
+        DgDownloadService.cancel("");
         deleteUnder(DgDownloadService.libraryDir(getContext()), true);
         call.resolve();
     }

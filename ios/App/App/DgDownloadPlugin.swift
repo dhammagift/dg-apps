@@ -23,6 +23,11 @@ import Capacitor
 //                    over all of them.
 //   cancel()      -> stops the transfer; the partial file is discarded and a waiting start() is refused
 //                    (the caller can start again)
+//   voice({id, files}) -> {path} once an offline voice's files are in voicesDirectory (dg-node read/js/voice-offline.js); files =
+//                    JSON [{path, bytes, sha256, urls}], the urls tried in order. The same background session, all tasks handed
+//                    over at once: that is the queue the library and the voices share, the system works through it with the app
+//                    away. "voice" events {id, loaded, total}. The page tells by this method that the app can do it.
+//   voiceClear({keep}) -> ends every voice whose files are not all in `keep` (JSON names) and deletes the other files
 //
 // The archive is unpacked here and deleted at once: the worker reads dg.db in place through
 // /dg-sql (DgSharedLibrary.swift), so the file is the library — there is no import into OPFS and
@@ -44,7 +49,9 @@ public class DgDownloadPlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDownloadDe
     public let pluginMethods: [CAPPluginMethod] = [
         CAPPluginMethod(name: "start", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "existing", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "cancel", returnType: CAPPluginReturnPromise)
+        CAPPluginMethod(name: "cancel", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "voice", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "voiceClear", returnType: CAPPluginReturnPromise)
     ]
 
     static let sessionIdentifier = "gift.dhamma.mobile.library"
@@ -115,7 +122,7 @@ public class DgDownloadPlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDownloadDe
                 self.waiting = [call]
                 self.unpackError = nil
                 if let running = tasks.compactMap({ $0 as? URLSessionDownloadTask })
-                    .first(where: { $0.state == .running || $0.state == .suspended }) {
+                    .first(where: { ($0.state == .running || $0.state == .suspended) && !Self.isVoice($0) }) {
                     self.task = running
                     running.resume()
                     return
@@ -137,7 +144,7 @@ public class DgDownloadPlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDownloadDe
             try? FileManager.default.removeItem(at: Self.packPlanURL)
             self.task = nil
             // Every transfer of the session, also one a previous run of the app started.
-            self.session.getAllTasks { tasks in tasks.forEach { $0.cancel() } }
+            self.session.getAllTasks { tasks in tasks.filter { !Self.isVoice($0) }.forEach { $0.cancel() } }
             calls.forEach { $0.reject("cancelled") }
             call.resolve()
         }
@@ -223,7 +230,7 @@ public class DgDownloadPlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDownloadDe
                     self.packTotal = set.reduce(0) { $0 + $1.bytes }
                     try? JSONEncoder().encode(set).write(to: Self.packPlanURL, options: .atomic)
                     let running = tasks.compactMap { $0 as? URLSessionDownloadTask }
-                        .filter { $0.state == .running || $0.state == .suspended }
+                        .filter { ($0.state == .running || $0.state == .suspended) && !Self.isVoice($0) }
                     // a transfer an earlier run left that this set does not need (another build, the single library)
                     for t in running where !set.contains(where: { $0.url == t.originalRequest?.url?.absoluteString }) { t.cancel() }
                     for entry in set {
@@ -324,6 +331,198 @@ public class DgDownloadPlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDownloadDe
             return
         }
         calls.forEach { $0.resolve(["path": DgLibrary.packsDirectory().path]) }
+    }
+
+    // MARK: - Offline voices
+
+    // A task carries its file as its description, which the system keeps with it: after a relaunch that is all there is to go by.
+    struct VoiceFile: Codable { let path: String; let bytes: Int64; let sha256: String; let urls: [String] }
+    private static let voiceMark = "dg-voice "
+    // Main thread, all of these
+    private var voices: [String: [VoiceFile]] = [:]          // id -> its files, until they are all here
+    private var voiceWaiting: [String: [CAPPluginCall]] = [:]
+    private var voiceTasks: [Int: VoiceFile] = [:]
+    private var voiceWritten: [String: Int64] = [:]          // by path, as the three below
+    private var voiceErrors: [String: Error] = [:]
+    private var voiceInstalling: Set<String> = []
+    private var voiceDropped: Set<String> = []               // cancelled: one that arrives all the same is deleted
+
+    // The app's own directory, not the library's: nothing in it is ever listed as a pack or read by the share extension.
+    private static func voicesDirectory() -> URL {
+        var dir = DgLibrary.legacyDirectory().deletingLastPathComponent().appendingPathComponent("dg-voices", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try? dir.setResourceValues(values)
+        }
+        return dir
+    }
+    private static func voiceHere(_ path: String) -> Bool {
+        return FileManager.default.fileExists(atPath: voicesDirectory().appendingPathComponent(path).path)
+    }
+    private static func isVoice(_ task: URLSessionTask) -> Bool { return task.taskDescription?.hasPrefix(voiceMark) == true }
+    private static func voiceFile(of task: URLSessionTask) -> VoiceFile? {
+        guard isVoice(task), let data = task.taskDescription?.dropFirst(voiceMark.count).data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(VoiceFile.self, from: data)
+    }
+
+    @objc func voice(_ call: CAPPluginCall) {
+        guard let id = call.getString("id"), let data = call.getString("files")?.data(using: .utf8),
+              let files = try? JSONDecoder().decode([VoiceFile].self, from: data), !files.isEmpty,
+              files.allSatisfy({ DgLibrary.safeName($0.path) }) else {
+            call.reject("bad file list")
+            return
+        }
+        DispatchQueue.main.async {
+            self.voiceWaiting[id, default: []].append(call)
+            self.voices[id] = files
+            for file in files {
+                self.voiceErrors[file.path] = nil
+                self.voiceDropped.remove(file.path)
+            }
+            // (after what voiceClear is still deleting)
+            Self.installQueue.async { self.session.getAllTasks { tasks in
+                DispatchQueue.main.async {
+                    guard self.voices[id] != nil else { return }   // cancelled meanwhile
+                    for file in files {
+                        if Self.voiceHere(file.path) { self.voiceWritten[file.path] = file.bytes; continue }
+                        // on its way for another voice, or since before a reload or a relaunch: joined
+                        if self.voiceInstalling.contains(file.path) || self.voiceTasks.values.contains(where: { $0.path == file.path }) { continue }
+                        if let task = tasks.first(where: { ($0.state == .running || $0.state == .suspended) && Self.voiceFile(of: $0)?.path == file.path }) {
+                            self.voiceTasks[task.taskIdentifier] = Self.voiceFile(of: task)
+                            task.resume()
+                        } else { self.fetchVoice(file) }
+                    }
+                    self.settleVoices()
+                }
+            } }
+        }
+    }
+
+    // main thread. The first of the file's servers; from where a transfer stopped, if the system left word of it and the
+    // checksum can tell whether the two halves are one file.
+    private func fetchVoice(_ file: VoiceFile) {
+        guard let url = file.urls.first.flatMap({ URL(string: $0) }), let description = try? JSONEncoder().encode(file) else {
+            voiceErrors[file.path] = DgSqlError("no server for \(file.path)")
+            return
+        }
+        let half = Self.voicesDirectory().appendingPathComponent(file.path + ".resume")
+        let task: URLSessionDownloadTask
+        if let data = try? Data(contentsOf: half) {
+            task = session.downloadTask(withResumeData: data)
+            try? FileManager.default.removeItem(at: half)
+        } else {
+            var request = URLRequest(url: url)
+            request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")   // the size asked about is the file's own
+            task = session.downloadTask(with: request)
+        }
+        task.taskDescription = Self.voiceMark + String(decoding: description, as: UTF8.self)
+        voiceTasks[task.taskIdentifier] = file
+        voiceWritten[file.path] = 0
+        task.resume()
+    }
+
+    // main thread
+    private func voiceFailed(_ file: VoiceFile, _ error: Error) {
+        if voiceDropped.contains(file.path) { return }
+        if file.urls.count > 1 {
+            fetchVoice(VoiceFile(path: file.path, bytes: file.bytes, sha256: file.sha256, urls: Array(file.urls.dropFirst())))
+        } else { voiceErrors[file.path] = error }
+    }
+
+    // main thread: the voices whose files are all here, or cannot be had
+    private func settleVoices() {
+        for (id, files) in voices {
+            let error = files.compactMap { voiceErrors[$0.path] }.first
+            if error == nil && !files.allSatisfy({ Self.voiceHere($0.path) }) { continue }
+            voices[id] = nil
+            let calls = voiceWaiting.removeValue(forKey: id) ?? []
+            if let error = error { calls.forEach { $0.reject("download failed: \(Self.plain(error))") } }
+            else { calls.forEach { $0.resolve(["path": Self.voicesDirectory().path]) } }
+        }
+    }
+
+    // A full disk in words the page knows, whatever language the phone speaks
+    private static func plain(_ error: Error) -> String {
+        let e = error as NSError
+        let full = (e.domain == NSPOSIXErrorDomain && e.code == 28) || (e.domain == NSCocoaErrorDomain && e.code == 640)
+            || (e.domain == NSURLErrorDomain && (e.code == -3000 || e.code == -3003))
+        if full { return "no space left on the device" }
+        return (e.domain == NSURLErrorDomain ? "network: " : "") + error.localizedDescription
+    }
+
+    // The session's queue: the temporary file is gone once this returns
+    private func voiceArrived(_ file: VoiceFile, _ task: URLSessionDownloadTask, _ location: URL) {
+        let target = Self.voicesDirectory().appendingPathComponent(file.path)
+        let held = target.appendingPathExtension("download")
+        let id = task.taskIdentifier
+        var refused: Error?
+        do {
+            if let http = task.response as? HTTPURLResponse, http.statusCode != 200 && http.statusCode != 206 {
+                throw DgSqlError("HTTP \(http.statusCode) for \(file.path)")
+            }
+            try? FileManager.default.removeItem(at: held)
+            try FileManager.default.moveItem(at: location, to: held)
+        } catch { refused = error }
+        DispatchQueue.main.async {
+            self.voiceTasks[id] = nil
+            if let error = refused { self.voiceFailed(file, error); self.settleVoices(); return }
+            self.voiceInstalling.insert(file.path)
+            Self.installQueue.async {
+                var failure: Error?
+                do {
+                    if !file.sha256.isEmpty {
+                        if try Self.sha256(of: held).lowercased() != file.sha256.lowercased() { throw DgSqlError("\(file.path) is damaged (checksum)") }
+                    } else {
+                        let handle = try FileHandle(forReadingFrom: held)
+                        defer { try? handle.close() }
+                        if handle.seekToEndOfFile() != UInt64(file.bytes) { throw DgSqlError("the connection ended before the end of \(file.path)") }
+                    }
+                    try? FileManager.default.removeItem(at: target)
+                    try FileManager.default.moveItem(at: held, to: target)
+                } catch { failure = error }
+                try? FileManager.default.removeItem(at: held)
+                DispatchQueue.main.async {
+                    self.voiceInstalling.remove(file.path)
+                    if self.voiceDropped.contains(file.path) { try? FileManager.default.removeItem(at: target) }
+                    else if let failure = failure { self.voiceFailed(file, failure) }
+                    else { self.voiceWritten[file.path] = file.bytes }
+                    self.settleVoices()
+                }
+            }
+        }
+    }
+
+    @objc func voiceClear(_ call: CAPPluginCall) {
+        let names = (call.getString("keep") ?? "[]").data(using: .utf8).flatMap { try? JSONDecoder().decode([String].self, from: $0) }
+        let keep = Set(names ?? [])
+        DispatchQueue.main.async {
+            for (id, files) in self.voices where !files.allSatisfy({ keep.contains($0.path) }) {
+                self.voices[id] = nil
+                self.voiceDropped.formUnion(files.map { $0.path }.filter { !keep.contains($0) })
+                (self.voiceWaiting.removeValue(forKey: id) ?? []).forEach { $0.reject("cancelled") }
+            }
+            self.voiceTasks = self.voiceTasks.filter { keep.contains($0.value.path) }
+            self.session.getAllTasks { tasks in
+                // (asked for again since: not in voiceDropped any more)
+                DispatchQueue.main.async {
+                    let mine = Set(self.voiceTasks.keys)
+                    for task in tasks {
+                        if let file = Self.voiceFile(of: task), !keep.contains(file.path), !mine.contains(task.taskIdentifier) { task.cancel() }
+                    }
+                }
+            }
+            Self.installQueue.async {
+                let dir = Self.voicesDirectory()
+                for name in (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? [] {
+                    var file = name
+                    for tail in [".download", ".resume"] where file.hasSuffix(tail) { file = String(file.dropLast(tail.count)) }
+                    if !keep.contains(file) { try? FileManager.default.removeItem(at: dir.appendingPathComponent(name)) }
+                }
+            }
+            call.resolve()
+        }
     }
 
     // MARK: - Unpacking
@@ -453,6 +652,7 @@ public class DgDownloadPlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDownloadDe
 
     public func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                            didFinishDownloadingTo location: URL) {
+        if let file = Self.voiceFile(of: downloadTask) { voiceArrived(file, downloadTask, location); return }
         // A pack: checked, unpacked and in place before this returns (the temporary file goes then).
         if let entry = packEntry(for: downloadTask) {
             // Only the move happens here (the temporary file goes when this returns): the checksum of ~110 MB and the
@@ -506,6 +706,16 @@ public class DgDownloadPlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDownloadDe
                            didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
                            totalBytesExpectedToWrite: Int64) {
         let id = downloadTask.taskIdentifier
+        if let file = Self.voiceFile(of: downloadTask) {
+            DispatchQueue.main.async {
+                self.voiceWritten[file.path] = totalBytesWritten
+                for (id, files) in self.voices where files.contains(where: { $0.path == file.path }) {
+                    self.notifyListeners("voice", data: ["id": id, "loaded": files.reduce(0) { $0 + min(self.voiceWritten[$1.path] ?? 0, $1.bytes) },
+                                                         "total": files.reduce(0) { $0 + $1.bytes }])
+                }
+            }
+            return
+        }
         DispatchQueue.main.async {
             if self.packTasks[id] != nil {
                 // one bar over the whole set
@@ -522,6 +732,20 @@ public class DgDownloadPlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDownloadDe
     }
 
     public func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let file = Self.voiceFile(of: task) {
+            guard let error = error else { return }   // whole: voiceArrived has it
+            // Stopped half-way by the system or the network (a cancelled one leaves no such word): the next try goes on from there
+            let half = (error as NSError).userInfo[NSURLSessionDownloadTaskResumeData] as? Data
+            DispatchQueue.main.async {
+                if let half = half, !file.sha256.isEmpty, !self.voiceDropped.contains(file.path) {
+                    try? half.write(to: Self.voicesDirectory().appendingPathComponent(file.path + ".resume"))
+                }
+                // not one of this run's: the app was closed in the middle; the page asks for it again
+                if self.voiceTasks.removeValue(forKey: task.taskIdentifier) != nil { self.voiceFailed(file, error) }
+                self.settleVoices()
+            }
+            return
+        }
         DispatchQueue.main.async {
             if self.packTasks.removeValue(forKey: task.taskIdentifier) != nil {
                 if let error = error { self.packError = self.packError ?? error }

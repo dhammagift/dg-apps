@@ -98,12 +98,13 @@ public class DgAlarmReceiver extends BroadcastReceiver {
         }
     }
 
-    /** A res/raw file by name, or the reader's own file (its address is kept by DgSoundPlugin). */
+    /** A res/raw file by name, or the reader's own file (its address is kept by DgSoundPlugin); the gong when that file was deleted. */
     private static Uri uriOf(Context context, String sound) {
         if ("own".equals(sound)) {
             SharedPreferences prefs = context.getSharedPreferences(DgSoundPlugin.PREFS, Context.MODE_PRIVATE);
             String own = prefs.getString("own_uri", null);
-            return own == null ? null : Uri.parse(own);
+            if (own != null && !DgSoundPlugin.ownGone(context)) return Uri.parse(own);
+            sound = "gong";
         }
         int res = context.getResources().getIdentifier(sound, "raw", context.getPackageName());
         return res == 0 ? null : Uri.parse("android.resource://" + context.getPackageName() + "/" + res);

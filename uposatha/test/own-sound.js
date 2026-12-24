@@ -77,6 +77,11 @@ const ls = (page, k) => page.evaluate((key) => JSON.parse(localStorage.getItem(k
         await page.reload({ waitUntil: 'load' });
         await page.waitForTimeout(3000);
         check('scheduled reminders use the shared own channel', await page.evaluate(() => window.__sched.flat().filter((c) => /uposatha-own/.test(c)).every((c) => c === 'uposatha-own-2') && window.__sched.flat().some((c) => c === 'uposatha-own-2')), true);
+        // The file of the own sound was deleted from the phone: the gong rings instead (owner 2026-12-24)
+        await ctx.addInitScript(() => { window.Capacitor.Plugins.DgSound.ownGone = () => Promise.resolve({ gone: true }); });
+        await page.reload({ waitUntil: 'load' });
+        await page.waitForTimeout(3000);
+        check('own sound deleted: no reminder on its silent channel, the gong instead', await page.evaluate(() => [window.__sched.flat().some((c) => /uposatha-own/.test(c)), window.__sched.flat().some((c) => /^uposatha-gong-v1/.test(c))]), [false, true]);
         check('no script errors', errors, []);
         await ctx.close();
 

@@ -165,6 +165,26 @@ public class DgSoundPlugin extends Plugin {
         }
     }
 
+    /** Whether the reader's own sound file was deleted: its channel is silent then, and the bridge rings the gong instead (owner 2026-12-24). */
+    @PluginMethod
+    public void ownGone(PluginCall call) {
+        JSObject out = new JSObject();
+        out.put("gone", ownGone(getContext()));
+        call.resolve(out);
+    }
+
+    static boolean ownGone(Context context) {
+        String own = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("own_uri", null);
+        if (own == null) return false;   // picked before the address was kept: cannot be told
+        try (InputStream in = context.getContentResolver().openInputStream(Uri.parse(own))) {
+            return in == null;
+        } catch (java.io.FileNotFoundException e) {
+            return true;
+        } catch (Exception e) {
+            return false;   // not allowed to look, which says nothing about the file
+        }
+    }
+
     /** A channel of a built-in sound on the stream the reader chose (see the class comment). */
     @PluginMethod
     public void channel(PluginCall call) {

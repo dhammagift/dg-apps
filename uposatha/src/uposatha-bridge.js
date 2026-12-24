@@ -491,7 +491,19 @@
           };
         }
         if (key === 'schedule') {
-          return function (o) {
+          return function schedule(o) {
+            // The reader's own sound was deleted from the phone: its channel cannot change its sound and is silent, so those
+            // reminders ring the gong (owner 2026-12-24). The page plans anew at every start, so this is looked at each time.
+            var isOwn = function (n) { return /^uposatha-own-/.test(n.channelId || ''); };
+            if (o && !o.ownSeen && (o.notifications || []).some(isOwn) && sound() && typeof sound().ownGone === 'function') {
+              return Promise.resolve(sound().ownGone()).catch(function () { return null; }).then(function (r) {
+                if (!r || !r.gone) return schedule(Object.assign({}, o, { ownSeen: true }));
+                var gong = { id: 'uposatha-gong-v1', name: isRu() ? 'Гонг' : 'Gong', sound: 'gong.mp3', importance: 4, visibility: 1, vibration: true };
+                return Promise.resolve(plugins.LocalNotifications.createChannel(gong)).catch(function () {}).then(function () {
+                  return schedule(Object.assign({}, o, { notifications: o.notifications.map(function (n) { return isOwn(n) ? Object.assign({}, n, { channelId: gong.id }) : n; }) }));
+                });
+              });
+            }
             // A plan is the page's list: its range, or none at all (the reminders turned off; the page then still schedules,
             // an empty plan, so that what is armed is cleared in turn). The test reminders (7990+) are not one.
             var notes = (o && o.notifications) || [];

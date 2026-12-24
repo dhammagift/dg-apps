@@ -100,10 +100,34 @@
                 });
             }, Promise.resolve());
         }).then(function () {
-            finish(report.cases.length === CASES.length && report.cases.every(function (c) { return c.ok; }));
+            return voices().then(function (r) { report.voices = r; }, function (e) { report.voices = { ok: false, error: String(e && e.message || e) }; });
+        }).then(function () {
+            finish(report.cases.length === CASES.length && report.cases.every(function (c) { return c.ok; }) && report.voices.ok);
         }).catch(function (e) {
             report.error = String(e && e.message || e);
             finish(false);
+        });
+    }
+    // Two offline voices through the native downloader (dg-node read/js/voice-offline.js, owner 2026-12-24), then a phrase
+    // read on the device. The UI test sends the app to the background while this step is on.
+    function voices() {
+        var get = function (k) { return localStorage.getItem(k) || ''; }, seen = 0, m;
+        var watch = setInterval(function () { if (/"p":0\.\d/.test(get('dg_voice_queue'))) seen++; }, 500);
+        return import('/read/js/voice-offline.js').then(function (mod) {
+            m = mod;
+            var native = typeof ((window.Capacitor.Plugins.DgDownload || {}).voice) === 'function';
+            step('voices: two asked for, native ' + native);
+            m.enqueue('pratham', 'Pratham');
+            m.enqueue('alan', 'Alan');
+            return wait(function () { return !get('dg_voice_queue') || /"err":"(space|server)"/.test(get('dg_voice_queue')); }, 10 * 60000).then(function () {
+                clearInterval(watch);
+                var here = get('dg_voice_offline');
+                step('voices here: ' + here + ', queue ' + (get('dg_voice_queue') || 'empty'));
+                return m.speak('Kata\u00f1ca bhikkhave dukkha\u1e41', 1, 'pratham').then(function (b) {
+                    var ok = native && /pratham/.test(here) && /alan/.test(here) && atob(b.slice(0, 8)).slice(0, 4) === 'RIFF' && b.length > 20000;
+                    return { ok: ok, native: native, here: here, progressSeen: seen, sound: b.length };
+                });
+            });
         });
     }
     var done = false;

@@ -36,6 +36,22 @@ final class PacksOnDeviceTests: XCTestCase {
         return String(label[range.lowerBound...])
     }
 
+    // Home, and back after a while: what is on its way must go on (the system's background session) and end well
+    private var left: Set<String> = []
+    private func leaveDuring(_ step: String, for seconds: UInt32) {
+        guard !left.contains(step) else { return }
+        let running = NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", "running: " + step, "running: " + step)
+        guard app.descendants(matching: .any).matching(running).firstMatch.exists else { return }
+        left.insert(step)
+        sleep(4)
+        shot("before-home-" + step)
+        XCUIDevice.shared.press(.home)
+        sleep(seconds)
+        app.activate()
+        sleep(3)
+        shot("back-" + step)
+    }
+
     func testPacksOffline() {
         continueAfterFailure = true
         app.launch()
@@ -44,6 +60,8 @@ final class PacksOnDeviceTests: XCTestCase {
         var tick = 0
         while Date() < deadline {
             answerAlerts()
+            leaveDuring("pressed Download", for: 40)
+            leaveDuring("voices", for: 40)
             if let v = verdict() { found = v; break }
             if tick % 24 == 0 { shot("waiting-\(tick / 12)min") }
             tick += 1

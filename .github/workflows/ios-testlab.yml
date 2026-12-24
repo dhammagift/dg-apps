@@ -71,6 +71,11 @@ jobs:
         run: |
           set -o pipefail
           xcrun simctl list devices available | head -40   # wakes the simulator service: the Intel image had no iPhone 17 for xcodebuild
+          # the packages first, tried again with a clean cache: a clone cut short failed the whole run (2026-12-24)
+          for i in 1 2 3; do
+            xcodebuild -resolvePackageDependencies -project ios/App/App.xcodeproj -scheme App -derivedDataPath ios/SimData 2>&1 | tail -3 && break
+            rm -rf ~/Library/Caches/org.swift.swiftpm ios/SimData/SourcePackages; sleep 10
+          done
           xcodebuild -project ios/App/App.xcodeproj -scheme App -configuration Debug -sdk iphonesimulator \
             -destination 'generic/platform=iOS Simulator' ARCHS="$(uname -m)" -derivedDataPath ios/SimData CODE_SIGNING_ALLOWED=NO \
             build 2>&1 | tail -5

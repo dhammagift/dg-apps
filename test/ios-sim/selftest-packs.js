@@ -81,8 +81,10 @@
                 if (b) { b.click(); presses++; step('pressed Download in the consent sheet'); }
                 if (presses > 2 || Date.now() - started > 120000) clearInterval(press);
             }, 1500);
-            return wait(function () { return window.dgOfflineDiagnostics && window.dgOfflineDiagnostics().mode === 'local'; }, DEADLINE_MS);
-        }).then(function (local) {
+            // told at once when the downloader gives up, not after the 30 minutes (2026-12-24)
+            return wait(function () { return window.dgLastPacksError || (window.dgOfflineDiagnostics && window.dgOfflineDiagnostics().mode === 'local'); }, DEADLINE_MS);
+        }).then(function () {
+            var local = window.dgOfflineDiagnostics && window.dgOfflineDiagnostics().mode === 'local';
             if (!local) throw new Error('the library never became local');
             var packs = (JSON.parse(localStorage.getItem('dg.offline.state') || '{}')).packs || [];
             step('library local: ' + JSON.stringify(packs));

@@ -38,10 +38,9 @@ import Capacitor
 // required-reason FileTimestamp APIs, and a plugin that does not use them needs no privacy manifest
 // of its own. The byte counts the page shows come from the transfer's progress events.
 //
-// ponytail: one download at a time, no resume-data bookkeeping (a restart re-requests the file and
-// the server's Range support does the rest), no notification and no Live Activity — progress is
-// forwarded to the page, which already has a progress card and now also gets DgProgress's idle
-// timer. Add resume data if a real network shows the server refusing Range.
+// ponytail: one download at a time; a break of the network is gone on from inside one start() only (retryPack, a voice's
+// .resume), no notification and no Live Activity — progress is forwarded to the page, which already has a progress card
+// and now also gets DgProgress's idle timer.
 @objc(DgDownloadPlugin)
 public class DgDownloadPlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDownloadDelegate, URLSessionTaskDelegate {
     public let identifier = "DgDownloadPlugin"
@@ -172,6 +171,7 @@ public class DgDownloadPlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDownloadDe
     struct PackFile: Codable { let url: String; let name: String; let sha256: String; let bytes: Int64 }
     private var packTasks: [Int: PackFile] = [:]     // main thread: running task id -> its file
     private var packWritten: [Int: Int64] = [:]      // main thread: bytes so far, per task
+    private var packTries: [String: Int] = [:]       // main thread: breaks of the network in this set, by url
     private var packTotal: Int64 = 0
     private var packWaiting: [CAPPluginCall] = []
     private var packError: Error?
@@ -227,6 +227,7 @@ public class DgDownloadPlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDownloadDe
                     self.preparing = false
                     self.packError = nil
                     self.packWritten = [:]
+                    self.packTries = [:]
                     self.packTotal = set.reduce(0) { $0 + $1.bytes }
                     try? JSONEncoder().encode(set).write(to: Self.packPlanURL, options: .atomic)
                     let running = tasks.compactMap { $0 as? URLSessionDownloadTask }
@@ -265,6 +266,28 @@ public class DgDownloadPlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDownloadDe
         }
         watchdog = item
         DispatchQueue.main.asyncAfter(deadline: .now() + 90, execute: item)
+    }
+
+    // main thread. One break of the network threw the whole library away (the simulator run of 2026-12-24: 3 of 171 MB, "The
+    // network connection was lost", and nothing more in 30 minutes). The file goes on from where it stopped, or from its
+    // beginning when the system left no word of that; its checksum tells whether the halves are one file. A few times in a
+    // row, later each time: the system does the waiting (earliestBeginDate), so it holds with the app away too.
+    private static let packRetries = 5
+    private func retryPack(_ entry: PackFile, after id: Int, _ error: Error, _ half: Data?) -> Bool {
+        let e = error as NSError, tried = packTries[entry.url] ?? 0
+        let network = [NSURLErrorTimedOut, NSURLErrorCannotFindHost, NSURLErrorCannotConnectToHost, NSURLErrorNetworkConnectionLost,
+                       NSURLErrorDNSLookupFailed, NSURLErrorNotConnectedToInternet, NSURLErrorSecureConnectionFailed]
+        guard e.domain == NSURLErrorDomain, network.contains(e.code), tried < Self.packRetries, let url = URL(string: entry.url) else { return false }
+        packTries[entry.url] = tried + 1
+        let resumable = entry.sha256.isEmpty ? nil : half
+        let t = resumable.map { session.downloadTask(withResumeData: $0) } ?? session.downloadTask(with: url)
+        t.earliestBeginDate = Date().addingTimeInterval(Double(tried) * 5 + 1)
+        packTasks[t.taskIdentifier] = entry
+        packWritten[t.taskIdentifier] = resumable == nil ? 0 : packWritten[id] ?? 0
+        packWritten[id] = nil
+        t.resume()
+        watch()   // counts from here: a file started over has fewer bytes than before
+        return true
     }
 
     private func packEntry(for task: URLSessionTask) -> PackFile? {
@@ -746,9 +769,13 @@ public class DgDownloadPlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDownloadDe
             }
             return
         }
+        let half = (error as NSError?)?.userInfo[NSURLSessionDownloadTaskResumeData] as? Data
         DispatchQueue.main.async {
-            if self.packTasks.removeValue(forKey: task.taskIdentifier) != nil {
-                if let error = error { self.packError = self.packError ?? error }
+            if let entry = self.packTasks.removeValue(forKey: task.taskIdentifier) {
+                if let error = error {
+                    if self.packError == nil && self.retryPack(entry, after: task.taskIdentifier, error, half) { return }
+                    self.packError = self.packError ?? error
+                }
                 self.settlePacks()
                 return
             }

@@ -86,6 +86,9 @@ public class MainActivity extends BridgeActivity {
         // A tap on a widget is on its way to a screen of the app: it is not made to wait for the mark's animation.
         final boolean fromWidget = WidgetOpenActivity.waiting();
         splash.setKeepOnScreenCondition(() -> !fromWidget && SystemClock.uptimeMillis() - shownAt < SPLASH_HOLD_MS);
+        // Recreated after the system let the process go (savedInstanceState): getIntent() is the ORIGINAL launch, handled long
+        // ago - acting on it again put the first day in place of the last one (owner 2026-12-24).
+        if (savedInstanceState != null) handledIntent = getIntent();
         super.onCreate(savedInstanceState);
 
         serveUpdatedFiles();
@@ -201,7 +204,10 @@ public class MainActivity extends BridgeActivity {
     }
 
     private void handleIntent(Intent intent) {
-        if (intent != null) openRoute(intent.getStringExtra("route"));
+        if (intent == null) return;
+        // Opened from Recents: Android hands back the intent that created the task, not a new request.
+        if ((intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return;
+        openRoute(intent.getStringExtra("route"));
     }
 
     private void openRoute(String route) {

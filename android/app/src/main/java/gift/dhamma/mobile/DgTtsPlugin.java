@@ -81,6 +81,7 @@ public class DgTtsPlugin extends Plugin implements TextToSpeech.OnInitListener {
     private String title = "Dhamma.gift";
     private String artist = "";
     private Bitmap artwork;
+    private String artworkPath;
     // Asked at most once per process. Android stops showing the dialog after two refusals anyway,
     // and a reader who said no should not be asked again every time they press play.
     private boolean askedNotifications;
@@ -226,7 +227,8 @@ public class DgTtsPlugin extends Plugin implements TextToSpeech.OnInitListener {
         // travels inside the APK under public/. Read it from there rather than over the WebView's
         // own scheme: the lock screen has to work with the network off.
         String art = call.getString("artwork");
-        if (art != null && !art.isEmpty()) artwork = assetBitmap(art);
+        // (the title changes with every line, the picture does not: decoded once)
+        if (art != null && !art.isEmpty() && !art.equals(artworkPath)) { artwork = assetBitmap(art); artworkPath = art; }
         getActivity().runOnUiThread(() -> {
             if (session != null) session.setMetadata(metadata());
             // And post it again if it is already up. voice.js sets playbackState BEFORE metadata,

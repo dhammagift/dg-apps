@@ -45,6 +45,40 @@
       return true;
     } catch (e) { return false; }
   }
+
+  // The app starts at the last word looked up, however long ago and also after the system has closed it (owner 2026-12-24:
+  // «пусть открывают ту страницу, какая была последняя, и не забывают её»). A word shared into the app or a shortcut brings its
+  // own address; left on the start screen = the start screen. As resumeLastPlace of dg-node's smoothScroll.js.
+  function resumeLastWord() {
+    var KEY = 'dgLastRoute', RUN = 'dgResumeRun';
+    // the word on the page as "/?q=": that page is in the app, a word's own address (/dukkha) is asked from the site
+    function place() {
+      var m = /^\/(ru\/)?([^/]*)$/.exec(location.pathname);
+      if (!m) return null;
+      var p = new URLSearchParams(location.search), word = p.get('q') || (m[2] === 'index.html' ? '' : decodeURIComponent(m[2]));
+      return word ? '/' + (m[1] || '') + '?q=' + encodeURIComponent(word) + (p.get('lang') ? '&lang=' + p.get('lang') : '') + location.hash : '';
+    }
+    function save() {
+      try { var at = place(); if (at !== null) localStorage.setItem(KEY, at); } catch (e) { /* storage blocked, a broken address */ }
+    }
+    var last = '';
+    try {
+      if (!sessionStorage.getItem(RUN)) {   // the first page of a run
+        sessionStorage.setItem(RUN, '1');
+        last = place() === '' ? localStorage.getItem(KEY) || '' : '';
+      }
+    } catch (e) { return false; }
+    if (/^\/(ru\/)?\?q=/.test(last)) { location.replace(last); return true; }
+    ['pushState', 'replaceState'].forEach(function (k) {
+      var orig = history[k];
+      history[k] = function () { var r = orig.apply(this, arguments); save(); return r; };
+    });
+    window.addEventListener('popstate', save);
+    window.addEventListener('pagehide', save);
+    save();
+    return false;
+  }
+  if (resumeLastWord()) return;
   if (ruAtOnce()) return;
 
   // The launch splash is native on Android (the animated mark of the system splash screen, res/drawable/

@@ -96,7 +96,7 @@ jobs:
 
       - name: Build Android Debug APK
         working-directory: android
-        run: ./gradlew assembleDebug --stacktrace
+        run: ./gradlew assembleDebug assembleDebugAndroidTest --stacktrace   # with the tests for Test Lab
 
       # Named apart from build-app.yml's dg-app-full-apk-*: this one's web half is older than its
       # native half, and the two must never be confused when picking a file to install.
@@ -104,7 +104,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: dg-app-android-only-${{ github.run_number }}
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          path: |
+            android/app/build/outputs/apk/debug/app-debug.apk
+            android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
           if-no-files-found: error
           retention-days: 30
 

@@ -142,7 +142,8 @@ public class NativeReviewTest {
     /** An offline voice (2026-12-24): downloaded by the native service, the page reloaded in the middle of it, then it speaks with no network. ~80 MB. */
     @Test
     public void offlineVoice() throws Exception {
-        final String module = "import('/read/js/voice-offline.js').then(function(m){return ";
+        // (the whole address: code given by evaluateJavascript has no base of its own to resolve a path against)
+        final String module = "import(location.origin+'/read/js/voice-offline.js').then(function(m){return ";
         try (ActivityScenario<MainActivity> s = ActivityScenario.launch(MainActivity.class)) {
             Thread.sleep(15000);
             js(s, "localStorage.setItem('dg.app.downloadDeclined','1');1");

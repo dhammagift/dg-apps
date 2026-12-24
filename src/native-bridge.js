@@ -1081,6 +1081,7 @@
     // page, Memo, the tools; owner 2026-11-12: «открывать с последнего места, где бы человек ни остался»). The return itself is
     // the site's (smoothScroll.js resumeLastPlace, with Settings' «При запуске открывать»). Home when left on home.
     (function keepPlace() {
+        if (window.top !== window) return;   // a preview over the page shares its storage, and is not the place
         function save() {
             if (!/^(https?|capacitor):$/.test(location.protocol) || /^\/(ru\/)?(login|settings)\//.test(location.pathname)) return;
             var home = /^\/(ru\/?)?$/.test(location.pathname) && !/[?&]q=/.test(location.search) && !location.hash;

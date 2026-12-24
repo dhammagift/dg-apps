@@ -20,8 +20,9 @@ permissions:
 jobs:
   zip:
     name: Build the Test Lab zip
-    runs-on: macos-26
-    timeout-minutes: 60
+    # Intel: the arm64 Macs were not given for hours ("not acquired by Runner", nine runs of 2026-12-24)
+    runs-on: macos-26-intel
+    timeout-minutes: 110
     steps:
       - uses: actions/checkout@v4
         with:

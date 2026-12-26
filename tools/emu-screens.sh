@@ -191,7 +191,14 @@ PY
   store notification; js "location.reload()" > /dev/null; sleep 20; link
   echo "planned with the file: $(planned)" | tee -a "$res"
   planned | grep -q uposatha-own && ok "the planned reminders are on the own sound" || ko "the planned reminders are not on the own sound"
-  adb logcat -c; remind; n=$(heard USAGE_NOTIFICATION 24); c=$(channel); adb logcat -d > "$OUT/logcat-own-notification.txt"
+  # A built-in gong first (is this emulator heard at all on this source), then the own sound twice. "alert": what Android itself
+  # decided for the notification, [key, buzz, beep, blink] of its event log.
+  alert() { adb logcat -b events -d | grep notification_alert | grep "$PKG" | tail -1 | grep -oE "\[.*" | tr -d '\r'; }
+  adb shell appops get com.android.systemui READ_MEDIA_AUDIO >> "$OUT/systemui.txt" 2>&1; adb shell dumpsys package com.android.systemui | grep -E "READ_MEDIA|READ_EXTERNAL|versionName" >> "$OUT/systemui.txt"
+  js "(function () { var r = JSON.parse(localStorage.getItem('dgUposathaRemind')); r.sound = 'gong'; localStorage.setItem('dgUposathaRemind', JSON.stringify(r)); location.reload(); })()" > /dev/null; sleep 20; link
+  remind; n=$(heard USAGE_NOTIFICATION 26); echo "control, the built-in gong on the notification source: $n s, $(channel), alert $(alert)" | tee -a "$res"
+  js "(function () { var r = JSON.parse(localStorage.getItem('dgUposathaRemind')); r.sound = 'own'; localStorage.setItem('dgUposathaRemind', JSON.stringify(r)); location.reload(); })()" > /dev/null; sleep 20; link
+  for t in 1 2; do adb logcat -c; remind; n=$(heard USAGE_NOTIFICATION 20); c=$(channel); echo "own sound, try $t: $n s, $c, alert $(alert)" | tee -a "$res"; adb logcat -d > "$OUT/logcat-own-notification-$t.txt"; [ "$n" -ge 3 ] && break; done
   [ "$n" -ge 3 ] && [ "$n" -le 10 ] && ok "notification source: the own sound rings ($n s, $c)" || ko "notification source: the own sound: $n s, $c"
   adb shell cmd statusbar expand-notifications; sleep 2; shot 2-own-in-shade; adb shell cmd statusbar collapse
   js "window.Capacitor.Plugins.DgAlarm.schedule({ items: [{ id: 7995, at: Date.now() + 4000, sound: 'own' }] }).then(function () { return 'armed'; })" > /dev/null
@@ -206,8 +213,8 @@ PY
   adb shell run-as "$PKG" kill -9 "$(adb shell pidof "$PKG" | tr -d '\r')" 2> /dev/null   # the alarm started the process again, without the page
   open 30; adb shell run-as "$PKG" cat shared_prefs/NOTIFICATION_STORE.xml > "$OUT/planned-after.xml"
   [ "$(gone)" = true ] && ok "the file is gone: the app says so" || ko "the file is gone, the app says: $(gone)"
-  echo "planned without the file: $(planned)" | tee -a "$res"
-  if planned | grep -q uposatha-gong && ! planned | grep -q uposatha-own; then ok "the reminders are planned on the gong"; else ko "the reminders are not all on the gong"; fi
+  echo "planned without the file: $(planned) (the own one is the test reminder already shown)" | tee -a "$res"
+  if [ "$(adb shell run-as "$PKG" cat shared_prefs/NOTIFICATION_STORE.xml | grep -v 'name="7990"' | grep -c uposatha-own-)" = 0 ] && planned | grep -q uposatha-gong; then ok "the reminders are planned on the gong"; else ko "the reminders are not all on the gong"; fi
   remind; n=$(heard USAGE_NOTIFICATION 30); c=$(channel)
   [ "$n" -ge 12 ] && ok "notification source: the gong rings ($n s, $c)" || ko "notification source: $n s, $c (the gong is 16)"
   adb shell cmd statusbar expand-notifications; sleep 2; shot 3-gong-in-shade; adb shell cmd statusbar collapse

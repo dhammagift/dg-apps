@@ -135,13 +135,13 @@ if [ "$PKG" = gift.dhamma.uposatha ] && [ "${4:-}" = ownsound ]; then
   link() { local pid; pid=$(adb shell pidof "$PKG" | tr -d '\r' | awk '{print $1}'); adb forward tcp:9222 "localabstract:webview_devtools_remote_${pid}" > /dev/null; }
   open() { adb shell monkey -p "$PKG" -c android.intent.category.LAUNCHER 1 > /dev/null 2>&1; sleep "${1:-25}"; link; }
   shot() { adb exec-out screencap -p > "$OUT/ownsound-$1.png"; }
-  tap() { # the middle of the first thing on the screen with this text
+  tap() { # the middle of the first thing on the screen whose text begins so
     adb shell rm -f /sdcard/ui.xml; adb shell uiautomator dump /sdcard/ui.xml > /dev/null 2>&1; adb pull /sdcard/ui.xml "$OUT/ui.xml" > /dev/null 2>&1
     local xy; xy=$(python3 - "$OUT/ui.xml" "$1" <<'PY'
 import re, sys
 t = open(sys.argv[1], encoding='utf-8', errors='replace').read()
 for n in re.findall(r'<node [^>]*>', t):
-    if re.search(r'(text|content-desc)="[^"]*' + re.escape(sys.argv[2]), n):
+    if re.search(r'(text|content-desc)="' + re.escape(sys.argv[2]), n):
         a = list(map(int, re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', n).groups())); print((a[0] + a[2]) // 2, (a[1] + a[3]) // 2); break
 PY
 )

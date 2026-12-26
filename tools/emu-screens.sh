@@ -2,7 +2,7 @@
 # Screens of the built Dhamma.Gift APK on an Android emulator (workflow android-screens.yml), so a
 # change can be looked at on a real Android WebView before it reaches the owner or a store
 # (owner, 2026-09-29: "сними себе сам ... проверь, пришли скриншоты").
-# Usage: tools/emu-screens.sh <apk> <out-dir> [package] [screens|shortcuts|edgetoedge|tray|widget|icons|alarms|reader]
+# Usage: tools/emu-screens.sh <apk> <out-dir> [package] [screens|shortcuts|edgetoedge|tray|widget|icons|alarms|ownsound|reader]
 set -u
 APK=$1; OUT=$2; PKG=${3:-gift.dhamma.mobile}
 REPO=$(cd "$(dirname "$0")/.." && pwd)
@@ -122,6 +122,94 @@ if [ "$PKG" = gift.dhamma.uposatha ] && [ "${4:-}" = alarms ]; then
   adb shell dumpsys alarm > "$OUT/dumpsys-alarm-off.txt"
   [ "$a4" -ge 50 ] && [ "$a5" -lt 10 ] && ok "turned off: $a4 alarms before, $a5 after" || ko "turned off: $a4 alarms before, $a5 after (want 50+ before and under 10 after)"
   if [ "${VIDEO:-0}" = 1 ]; then adb shell pkill -2 screenrecord; sleep 4; wait "$RECPID" 2>/dev/null; adb pull /sdcard/alarms2.mp4 "$OUT/alarms-2.mp4" > /dev/null; fi
+  cat "$res"; exit $fail
+fi
+# The reader's own sound deleted from the phone (f2a0c54): the gong rings instead of silence. As a person has it: a file picked in
+# Android's own picker, a reminder heard with it, the file deleted, a reminder heard again - on both sound sources, and one set
+# before the file was deleted, with the app closed. What sounds is told by how long the system plays it: the picked file is 6 s,
+# the gong 16. Needs the DEBUG apk (DevTools, run-as).
+if [ "$PKG" = gift.dhamma.uposatha ] && [ "${4:-}" = ownsound ]; then
+  res="$OUT/ownsound-result.txt"; : > "$res"; fail=0
+  ok() { echo "PASS $*" | tee -a "$res"; }; ko() { echo "FAIL $*" | tee -a "$res"; fail=1; }
+  js() { node "$REPO/tools/emu-eval.js" "$1"; }
+  link() { local pid; pid=$(adb shell pidof "$PKG" | tr -d '\r' | awk '{print $1}'); adb forward tcp:9222 "localabstract:webview_devtools_remote_${pid}" > /dev/null; }
+  open() { adb shell monkey -p "$PKG" -c android.intent.category.LAUNCHER 1 > /dev/null 2>&1; sleep "${1:-25}"; link; }
+  shot() { adb exec-out screencap -p > "$OUT/ownsound-$1.png"; }
+  tap() { # the middle of the first thing on the screen with this text
+    adb shell rm -f /sdcard/ui.xml; adb shell uiautomator dump /sdcard/ui.xml > /dev/null 2>&1; adb pull /sdcard/ui.xml "$OUT/ui.xml" > /dev/null 2>&1
+    local xy; xy=$(python3 - "$OUT/ui.xml" "$1" <<'PY'
+import re, sys
+t = open(sys.argv[1], encoding='utf-8', errors='replace').read()
+for n in re.findall(r'<node [^>]*>', t):
+    if re.search(r'(text|content-desc)="[^"]*' + re.escape(sys.argv[2]), n):
+        a = list(map(int, re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', n).groups())); print((a[0] + a[2]) // 2, (a[1] + a[3]) // 2); break
+PY
+)
+    [ -n "$xy" ] && adb shell input tap $xy
+  }
+  heard() { # heard <USAGE_...> <seconds to listen>: how many seconds a player of that kind was playing
+    local end=$(( $(date +%s) + $2 )) first='' last=''
+    while [ "$(date +%s)" -lt "$end" ]; do
+      if adb shell dumpsys audio | grep "state:started" | grep -q "usage=$1 "; then last=$(date +%s); [ -z "$first" ] && first=$last; fi
+      sleep 0.4
+    done
+    [ -z "$first" ] && echo 0 || echo $((last - first + 1))
+  }
+  remind() { # a test reminder "now" through the page's own button: which channel it came on
+    js "(async function () { document.getElementById('tst-kind').value = 'upo'; document.getElementById('tst-go').click(); return 'sent'; })()" > /dev/null
+  }
+  channel() { adb shell dumpsys notification --noredact | tr -d '\r' | grep -A40 "NotificationRecord.*$PKG" | grep -oE "channel=uposatha-[a-z0-9-]+" | head -1; }
+  store() { js "(function () { var r = JSON.parse(localStorage.getItem('dgUposathaRemind') || '{}'); Object.assign(r, { on: true, lead: 24, d8: true, d14: true, d15: true, sound: 'own', ownChannel: window.__own.channelId, ownName: window.__own.name });
+    localStorage.setItem('dgUposathaRemind', JSON.stringify(r)); localStorage.setItem('dgUposathaSoundStream', '$1'); return 'source $1'; })()"; }
+  planned() { adb shell run-as "$PKG" cat shared_prefs/NOTIFICATION_STORE.xml | grep -oE "uposatha-(own-[0-9]+|gong-v1)" | sed 's/-[0-9]*$//' | sort | uniq -c | tr -s ' \n' ' '; }
+
+  python3 - "$OUT/dg-own-bell.wav" <<'PY'
+import math, struct, sys, wave
+w = wave.open(sys.argv[1], 'w'); w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000)
+w.writeframes(b''.join(struct.pack('<h', int(9000 * math.sin(i * 0.25))) for i in range(16000 * 6))); w.close()
+PY
+  adb push "$OUT/dg-own-bell.wav" /sdcard/Download/dg-own-bell.wav > /dev/null
+  adb shell am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file:///sdcard/Download/dg-own-bell.wav > /dev/null
+  adb shell pm grant "$PKG" android.permission.POST_NOTIFICATIONS
+  adb logcat -b crash -c
+  open 30
+  # 1. picked in Android's own window
+  js "(function () { window.Capacitor.Plugins.DgSound.pick().then(function (r) { window.__own = r; }, function (e) { window.__own = { error: String(e && e.message || e) }; }); return 'picker'; })()" > /dev/null
+  sleep 8; shot 1-picker; tap dg-own-bell
+  sleep 5; own=$(js "JSON.stringify(window.__own || null)")
+  if ! echo "$own" | grep -q channelId; then tap "Show roots"; sleep 3; tap Downloads; sleep 4; shot 1-picker-downloads; tap dg-own-bell; sleep 5; own=$(js "JSON.stringify(window.__own || null)"); fi
+  echo "picked: $own" | tee -a "$res"
+  echo "$own" | grep -q channelId && ok "the file is picked in Android's window" || { ko "the file was not picked"; cat "$res"; exit 1; }
+  uri=$(adb shell run-as "$PKG" cat shared_prefs/dg_sound.xml | grep -oE 'content://[^<"]+'); file=$(adb shell content query --uri "$uri" --projection _data | tr -d '\r' | sed -n 's/.*_data=//p')
+  echo "kept as $uri = $file" | tee -a "$res"
+  gone() { js "window.Capacitor.Plugins.DgSound.ownGone().then(function (r) { return String(r.gone); })"; }
+  [ "$(gone)" = false ] && ok "the file is there: the app says so" || ko "the file is there, the app says: $(gone)"
+  # 2. with the file: it sounds itself, on both sources
+  store notification; js "location.reload()" > /dev/null; sleep 20; link
+  echo "planned with the file: $(planned)" | tee -a "$res"
+  planned | grep -q uposatha-own && ok "the planned reminders are on the own sound" || ko "the planned reminders are not on the own sound"
+  remind; n=$(heard USAGE_NOTIFICATION 24); c=$(channel)
+  [ "$n" -ge 3 ] && [ "$n" -le 10 ] && ok "notification source: the own sound rings ($n s, $c)" || ko "notification source: the own sound: $n s, $c"
+  adb shell cmd statusbar expand-notifications; sleep 2; shot 2-own-in-shade; adb shell cmd statusbar collapse
+  js "window.Capacitor.Plugins.DgAlarm.schedule({ items: [{ id: 7995, at: Date.now() + 4000, sound: 'own' }] }).then(function () { return 'armed'; })" > /dev/null
+  n=$(heard USAGE_ALARM 28); [ "$n" -ge 3 ] && [ "$n" -le 10 ] && ok "alarm source: the own sound rings ($n s)" || ko "alarm source: the own sound: $n s"
+  # 3. set with the file, then the file deleted and the app closed
+  js "window.Capacitor.Plugins.DgAlarm.schedule({ items: [{ id: 7996, at: Date.now() + 25000, sound: 'own' }] }).then(function () { return 'armed'; })" > /dev/null
+  adb shell rm "'$file'"; adb shell ls "'$file'" > /dev/null 2>&1 && ko "the file could not be deleted" || ok "the file is deleted from the phone"
+  adb shell input keyevent KEYCODE_HOME; sleep 2; adb shell am kill "$PKG"
+  n=$(heard USAGE_ALARM 55); [ "$n" -ge 12 ] && ok "alarm source, the app closed, set before the file was deleted: the gong rings ($n s)" || ko "alarm source, the app closed: $n s of sound (the gong is 16)"
+  # 4. opened again: planned anew, and a reminder rings the gong
+  open 30
+  [ "$(gone)" = true ] && ok "the file is gone: the app says so" || ko "the file is gone, the app says: $(gone)"
+  echo "planned without the file: $(planned)" | tee -a "$res"
+  if planned | grep -q uposatha-gong && ! planned | grep -q uposatha-own; then ok "the reminders are planned on the gong"; else ko "the reminders are not all on the gong"; fi
+  remind; n=$(heard USAGE_NOTIFICATION 30); c=$(channel)
+  [ "$n" -ge 12 ] && ok "notification source: the gong rings ($n s, $c)" || ko "notification source: $n s, $c (the gong is 16)"
+  adb shell cmd statusbar expand-notifications; sleep 2; shot 3-gong-in-shade; adb shell cmd statusbar collapse
+  js "localStorage.setItem('dgUposathaSoundStream', 'alarm'); location.reload()" > /dev/null; sleep 20; link
+  remind; n=$(heard USAGE_ALARM 30); [ "$n" -ge 12 ] && ok "alarm source: the gong rings ($n s)" || ko "alarm source: $n s (the gong is 16)"
+  shot 4-end; adb shell dumpsys notification --noredact > "$OUT/dumpsys-notification.txt"
+  adb logcat -b crash -d > "$OUT/crash-buffer.txt"; grep -q "Process: $PKG" "$OUT/crash-buffer.txt" && ko "a crash (crash-buffer.txt)" || ok "no crash"
   cat "$res"; exit $fail
 fi
 # Edge to edge (dg-apps#41): the Uposatha app must run UNDER the transparent system bars instead of

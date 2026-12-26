@@ -188,7 +188,7 @@ PY
   store notification; js "location.reload()" > /dev/null; sleep 20; link
   echo "planned with the file: $(planned)" | tee -a "$res"
   planned | grep -q uposatha-own && ok "the planned reminders are on the own sound" || ko "the planned reminders are not on the own sound"
-  remind; n=$(heard USAGE_NOTIFICATION 24); c=$(channel)
+  adb logcat -c; remind; n=$(heard USAGE_NOTIFICATION 24); c=$(channel); adb logcat -d > "$OUT/logcat-own-notification.txt"
   [ "$n" -ge 3 ] && [ "$n" -le 10 ] && ok "notification source: the own sound rings ($n s, $c)" || ko "notification source: the own sound: $n s, $c"
   adb shell cmd statusbar expand-notifications; sleep 2; shot 2-own-in-shade; adb shell cmd statusbar collapse
   js "window.Capacitor.Plugins.DgAlarm.schedule({ items: [{ id: 7995, at: Date.now() + 4000, sound: 'own' }] }).then(function () { return 'armed'; })" > /dev/null
@@ -196,10 +196,12 @@ PY
   # 3. set with the file, then the file deleted and the app closed
   js "window.Capacitor.Plugins.DgAlarm.schedule({ items: [{ id: 7996, at: Date.now() + 25000, sound: 'own' }] }).then(function () { return 'armed'; })" > /dev/null
   adb shell rm "'$file'"; adb shell ls "'$file'" > /dev/null 2>&1 && ko "the file could not be deleted" || ok "the file is deleted from the phone"
-  adb shell input keyevent KEYCODE_HOME; sleep 2; adb shell am kill "$PKG"
+  adb shell input keyevent KEYCODE_HOME; sleep 2; adb shell run-as "$PKG" kill -9 "$(adb shell pidof "$PKG" | tr -d '\r')"   # as Android ends it: its alarms stay
+  sleep 1; echo "the app's process after it was closed: '$(adb shell pidof "$PKG" | tr -d '\r')'" | tee -a "$res"
   n=$(heard USAGE_ALARM 55); [ "$n" -ge 12 ] && ok "alarm source, the app closed, set before the file was deleted: the gong rings ($n s)" || ko "alarm source, the app closed: $n s of sound (the gong is 16)"
   # 4. opened again: planned anew, and a reminder rings the gong
-  open 30
+  adb shell run-as "$PKG" kill -9 "$(adb shell pidof "$PKG" | tr -d '\r')" 2> /dev/null   # the alarm started the process again, without the page
+  open 30; adb shell run-as "$PKG" cat shared_prefs/NOTIFICATION_STORE.xml > "$OUT/planned-after.xml"
   [ "$(gone)" = true ] && ok "the file is gone: the app says so" || ko "the file is gone, the app says: $(gone)"
   echo "planned without the file: $(planned)" | tee -a "$res"
   if planned | grep -q uposatha-gong && ! planned | grep -q uposatha-own; then ok "the reminders are planned on the gong"; else ko "the reminders are not all on the gong"; fi

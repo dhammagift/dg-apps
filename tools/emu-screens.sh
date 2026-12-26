@@ -175,9 +175,12 @@ PY
   open 30
   # 1. picked in Android's own window
   js "(function () { window.Capacitor.Plugins.DgSound.pick().then(function (r) { window.__own = r; }, function (e) { window.__own = { error: String(e && e.message || e) }; }); return 'picker'; })()" > /dev/null
-  sleep 8; shot 1-picker; tap dg-own-bell
-  sleep 5; own=$(js "JSON.stringify(window.__own || null)")
-  if ! echo "$own" | grep -q channelId; then tap "Show roots"; sleep 3; tap Downloads; sleep 4; shot 1-picker-downloads; tap dg-own-bell; sleep 5; own=$(js "JSON.stringify(window.__own || null)"); fi
+  own=null
+  for i in $(seq 12); do   # a slow emulator: the file, else the Downloads of the open drawer, else the drawer
+    sleep 5; own=$(js "JSON.stringify(window.__own || null)"); [ "$own" = null ] || break
+    tap dg-own-bell || { grep -q 'text="Open from"' "$OUT/ui.xml" && tap Downloads; } || tap "Show roots" || true
+  done
+  shot 1-after-the-picker
   echo "picked: $own" | tee -a "$res"
   echo "$own" | grep -q channelId && ok "the file is picked in Android's window" || { ko "the file was not picked"; cat "$res"; exit 1; }
   uri=$(adb shell run-as "$PKG" cat shared_prefs/dg_sound.xml | grep -oE 'content://[^<"]+'); file=$(adb shell content query --uri "$uri" --projection _data | tr -d '\r' | sed -n 's/.*_data=//p')

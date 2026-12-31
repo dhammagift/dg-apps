@@ -16,7 +16,7 @@ open() { adb shell monkey -p "$PKG" -c android.intent.category.LAUNCHER 1 > /dev
 shot() { adb exec-out screencap -p > "$OUT/tap-$1.png"; }
 seed() { KEEP_MS=20000 timeout 60 node "$REPO/tools/emu-upo-seed.js" | tee -a "$res"; sleep 15; link; }
 alarms() { adb shell dumpsys alarm | grep -cE "Alarm\{[^}]* $PKG\}"; }
-bad() { adb logcat -d -b crash,main,system | grep -cE "Process: $PKG|ANR in $PKG|Force finishing activity .*$PKG|Bad notification.*$PKG"; }
+bad() { adb logcat -d -b crash,main,system | grep -cE "Process: $PKG|ANR in $PKG|Force finishing activity .*$PKG|Bad notification.*$PKG|LicenseCheckException|cmp=$PKG/com.pairip"; }
 front() { adb shell dumpsys activity activities | grep -E "topResumedActivity|mResumedActivity|ResumedActivity:" | grep -c "$PKG/.MainActivity"; }
 die() { adb shell input keyevent KEYCODE_HOME; sleep 2; adb shell "kill -9 \$(pidof $PKG)"; sleep 2; }   # as Android ends it: the alarms and the shade stay
 bounds() { # the middle of the first thing on the screen whose text begins so
@@ -44,15 +44,25 @@ grant() { for p in POST_NOTIFICATIONS ACCESS_COARSE_LOCATION ACCESS_FINE_LOCATIO
 # A reminder that comes with the app closed: the alarm starts the process (the sound), the tap comes while it plays
 soon() { js "(async function () { var P = window.Capacitor.Plugins, at = Date.now() + 25000; await P.DgAlarm.schedule({ items: [{ id: 7996, at: at, sound: 'gong' }] });
   await P.LocalNotifications.schedule({ notifications: [{ id: 7996, title: 'Tap me', body: 'closed app', channelId: 'uposatha-gong-v1', schedule: { at: new Date(at), allowWhileIdle: true }, extra: { url: '/uposatha-calendar' } }] }); return 'armed'; })()" | tee -a "$res"; }
+# Google puts its own licence check into the APKs Play hands out (pairip): one that did not come from Play closes itself with a
+# dialog. Our own app on our own emulator: installed in the name of the Play Store, as a phone has it.
+initiator() { adb shell dumpsys package "$PKG" | tr -d '\r' | grep -oE "(initiating|installInitiating|installerPackageName|installInitiator)[A-Za-z]*=[^ ]*" | sort -u | tr '\n' ' '; }
+asplay() { # asplay <apk>
+  local uid; uid=$(adb shell pm list packages -U com.android.vending | tr -d '\r' | sed -n 's/^package:com.android.vending uid://p' | head -1)
+  adb push "$1" /data/local/tmp/a.apk > /dev/null; adb shell chmod 644 /data/local/tmp/a.apk
+  adb shell "su $uid pm install -r -i com.android.vending /data/local/tmp/a.apk" 2>&1 | tr -d '\r' | tail -2 | tee -a "$OUT/installs.txt"
+  echo "$1 by uid $uid: $(initiator)" >> "$OUT/installs.txt"
+}
+installed() { adb shell dumpsys package "$PKG" | tr -d '\r' | sed -n 's/.*versionCode=\([0-9]*\).*/\1/p' | head -1; }
 if [ -n "$APKS" ]; then
   new=$(ls "$APKS" | sed 's/.apk$//' | sort -n | tail -1)
   say "$(adb shell getprop ro.build.version.release | tr -d '\r'), API $(adb shell getprop ro.build.version.sdk | tr -d '\r'), to $new"
-  for old in $(ls "$APKS" | sed 's/.apk$//' | sort -rn | tail -n +2); do
-    adb uninstall "$PKG" > /dev/null; adb install "$APKS/$old.apk" > /dev/null || { ko "$old did not install"; continue; }; grant
+  for old in $(ls "$APKS" | sed 's/.apk$//' | sort -rn | sed -n '2p;$p' | uniq); do
+    adb uninstall "$PKG" > /dev/null; asplay "$APKS/$old.apk" > /dev/null; [ "$(installed)" = "$old" ] || { ko "$old did not install as Play's: $(tail -2 "$OUT/installs.txt")"; continue; }; grant; say "$old: $(initiator)"
     open 40; seed; say "$old: $(alarms) alarms"
     remind; soon; adb shell input keyevent KEYCODE_HOME
     adb logcat -c; adb logcat -b crash -c
-    adb install -r "$APKS/$new.apk" > "$OUT/install-$old.txt" 2>&1 || { ko "$old: $new did not install over it: $(tail -1 "$OUT/install-$old.txt")"; continue; }
+    asplay "$APKS/$new.apk" > /dev/null; [ "$(installed)" = "$new" ] || { ko "$old: $new did not install over it: $(tail -2 "$OUT/installs.txt")"; continue; }
     say "$old updated to $new: $(alarms) alarms"
     sleep 45; b=$(bad); [ "$b" = 0 ] && ok "$old-$new, a reminder due after the update, the app not opened: no crash" || ko "$old-$new, after the update: crash or ANR lines $b"
     adb logcat -d > "$OUT/logcat-$old-after-update.txt"; adb logcat -b crash -d > "$OUT/crash-$old-after-update.txt"
@@ -62,8 +72,8 @@ if [ -n "$APKS" ]; then
     link; remind; die; tapit "$old-then-killed"
     link; soon; die; sleep 40; tapit "$old-then-came-while-closed" "Tap me"
     # once more, the old version's reminder tapped straight after the update
-    adb uninstall "$PKG" > /dev/null; adb install "$APKS/$old.apk" > /dev/null; grant; open 40; seed; remind; adb shell input keyevent KEYCODE_HOME
-    adb install -r "$APKS/$new.apk" > /dev/null 2>&1; sleep 5; tapit "$old-in-shade-over-update"
+    adb uninstall "$PKG" > /dev/null; asplay "$APKS/$old.apk" > /dev/null; grant; open 40; seed; remind; adb shell input keyevent KEYCODE_HOME
+    asplay "$APKS/$new.apk" > /dev/null; sleep 5; tapit "$old-in-shade-over-update"
     adb shell dumpsys activity exit-info "$PKG" > "$OUT/exit-info-$old.txt"; grep -E "reason=" "$OUT/exit-info-$old.txt" | sed 's/^ *//' | cut -c1-150 | sort | uniq -c | tee -a "$res"
   done
   say "---"; exit $fail

@@ -2,9 +2,11 @@
 # Uposatha: a tap on a reminder in the shade has to open the app (owner 2026-12-31: it falls over instead, sometimes "keeps
 # stopping", since he cleared the app's memory). The STORE build (R8) is what is tested: a google_apis image is a userdebug
 # Android, so its WebView answers DevTools and adb is root there. Called by emu-screens.sh (mode notiftap).
-# Usage: tools/emu-notiftap.sh <out-dir> <package>
+# Usage: tools/emu-notiftap.sh <out-dir> <package> [<dir of apks>]
+# With a directory of the store's APKs (<versionCode>.apk, workflow play-apks.yml): the update instead (mode notifupdate) - each older
+# version sets its reminders, the newest is installed over it as Play does, and what the old one left in the shade and on the clock is tapped.
 set -u
-OUT=$1; PKG=$2; REPO=$(cd "$(dirname "$0")/.." && pwd)
+OUT=$1; PKG=$2; APKS=${3:-}; REPO=$(cd "$(dirname "$0")/.." && pwd)
 res="$OUT/notiftap-result.txt"; : > "$res"; fail=0
 say() { echo "$*" | tee -a "$res"; }; ok() { say "PASS $*"; }; ko() { say "FAIL $*"; fail=1; }
 adb root > /dev/null; sleep 4; adb wait-for-device
@@ -31,14 +33,42 @@ remind() { js "(async function () { document.getElementById('tst-kind').value = 
 tapit() { # tapit <case> [text]: tap the reminder in the shade, then see what is in front
   local name=$1 xy; adb logcat -c; adb logcat -b crash -c
   adb shell cmd statusbar expand-notifications; sleep 3; shot "$name-shade"
-  xy=$(bounds "${2:-Uposatha \\(test\\)}")
+  xy=$(bounds "${2:-Uposatha \\(test\\)}"); sleep 2; xy=$(bounds "${2:-Uposatha \\(test\\)}")   # the second look: the shade has settled
   if [ -z "$xy" ]; then ko "$name: no reminder in the shade"; adb shell cmd statusbar collapse; return; fi
   adb shell input tap $xy; sleep 4; shot "$name-4s"; sleep 16; shot "$name-20s"
   adb logcat -d > "$OUT/logcat-$name.txt"; adb logcat -b crash -d > "$OUT/crash-$name.txt"
   local b f; b=$(bad); f=$(front)
   [ "$b" = 0 ] && [ "$f" -ge 1 ] && ok "$name: the app is open, no crash ($(alarms) alarms)" || { ko "$name: crash or ANR lines $b, app in front $f"; grep -hE -A14 "FATAL EXCEPTION|ANR in" "$OUT/crash-$name.txt" "$OUT/logcat-$name.txt" | head -40 | tee -a "$res"; }
 }
-adb shell pm grant "$PKG" android.permission.POST_NOTIFICATIONS
+grant() { for p in POST_NOTIFICATIONS ACCESS_COARSE_LOCATION ACCESS_FINE_LOCATION; do adb shell pm grant "$PKG" android.permission.$p; done; }
+# A reminder that comes with the app closed: the alarm starts the process (the sound), the tap comes while it plays
+soon() { js "(async function () { var P = window.Capacitor.Plugins, at = Date.now() + 25000; await P.DgAlarm.schedule({ items: [{ id: 7996, at: at, sound: 'gong' }] });
+  await P.LocalNotifications.schedule({ notifications: [{ id: 7996, title: 'Tap me', body: 'closed app', channelId: 'uposatha-gong-v1', schedule: { at: new Date(at), allowWhileIdle: true }, extra: { url: '/uposatha-calendar' } }] }); return 'armed'; })()" | tee -a "$res"; }
+if [ -n "$APKS" ]; then
+  new=$(ls "$APKS" | sed 's/.apk$//' | sort -n | tail -1)
+  say "$(adb shell getprop ro.build.version.release | tr -d '\r'), API $(adb shell getprop ro.build.version.sdk | tr -d '\r'), to $new"
+  for old in $(ls "$APKS" | sed 's/.apk$//' | sort -rn | tail -n +2); do
+    adb uninstall "$PKG" > /dev/null; adb install "$APKS/$old.apk" > /dev/null || { ko "$old did not install"; continue; }; grant
+    open 40; seed; say "$old: $(alarms) alarms"
+    remind; soon; adb shell input keyevent KEYCODE_HOME
+    adb logcat -c; adb logcat -b crash -c
+    adb install -r "$APKS/$new.apk" > "$OUT/install-$old.txt" 2>&1 || { ko "$old: $new did not install over it: $(tail -1 "$OUT/install-$old.txt")"; continue; }
+    say "$old updated to $new: $(alarms) alarms"
+    sleep 45; b=$(bad); [ "$b" = 0 ] && ok "$old-$new, a reminder due after the update, the app not opened: no crash" || ko "$old-$new, after the update: crash or ANR lines $b"
+    adb logcat -d > "$OUT/logcat-$old-after-update.txt"; adb logcat -b crash -d > "$OUT/crash-$old-after-update.txt"
+    tapit "$old-due-after-update" "Tap me"
+    sleep 20; link; say "opened: $(alarms) alarms"
+    remind; adb shell input keyevent KEYCODE_HOME; sleep 2; tapit "$old-then-alive"
+    link; remind; die; tapit "$old-then-killed"
+    link; soon; die; sleep 40; tapit "$old-then-came-while-closed" "Tap me"
+    # once more, the old version's reminder tapped straight after the update
+    adb uninstall "$PKG" > /dev/null; adb install "$APKS/$old.apk" > /dev/null; grant; open 40; seed; remind; adb shell input keyevent KEYCODE_HOME
+    adb install -r "$APKS/$new.apk" > /dev/null 2>&1; sleep 5; tapit "$old-in-shade-over-update"
+    adb shell dumpsys activity exit-info "$PKG" > "$OUT/exit-info-$old.txt"; grep -E "reason=" "$OUT/exit-info-$old.txt" | sed 's/^ *//' | cut -c1-150 | sort | uniq -c | tee -a "$res"
+  done
+  say "---"; exit $fail
+fi
+grant
 say "$(adb shell getprop ro.build.version.release | tr -d '\r'), API $(adb shell getprop ro.build.version.sdk | tr -d '\r'), $(adb shell dumpsys package "$PKG" | grep -m1 versionName | tr -d ' \r')"
 open 40; seed; say "reminders set: $(alarms) alarms"
 remind; adb shell input keyevent KEYCODE_HOME; sleep 2; tapit 1-alive
@@ -49,13 +79,10 @@ adb logcat -c; adb logcat -b crash -c; open 25; b=$(bad); [ "$b" = 0 ] && ok "4-
 adb logcat -d > "$OUT/logcat-4-force-stopped.txt"; shot 4-force-stopped
 remind; die; tapit 5-after-force-stop
 # "Clear storage" in Android's settings, then everything from the start
-adb shell pm clear "$PKG" > /dev/null; adb shell pm grant "$PKG" android.permission.POST_NOTIFICATIONS; say "storage cleared: $(alarms) alarms left"
+adb shell pm clear "$PKG" > /dev/null; grant; say "storage cleared: $(alarms) alarms left"
 open 40; seed; say "reminders set again: $(alarms) alarms"
 remind; adb shell input keyevent KEYCODE_HOME; sleep 2; tapit 6-cleared-alive
 remind; die; tapit 7-cleared-killed
-# A reminder that comes with the app closed: the alarm starts the process (the sound), the tap comes while it plays
-soon() { js "(async function () { var P = window.Capacitor.Plugins, at = Date.now() + 25000; await P.DgAlarm.schedule({ items: [{ id: 7996, at: at, sound: 'gong' }] });
-  await P.LocalNotifications.schedule({ notifications: [{ id: 7996, title: 'Tap me', body: 'closed app', channelId: 'uposatha-gong-v1', schedule: { at: new Date(at), allowWhileIdle: true }, extra: { url: '/uposatha-calendar' } }] }); return 'armed'; })()" | tee -a "$res"; }
 link; soon; die; sleep 26; tapit 8-came-while-closed "Tap me"
 link; soon; adb shell input keyevent KEYCODE_HOME; sleep 27; tapit 9-came-in-background "Tap me"
 adb shell dumpsys notification --noredact > "$OUT/dumpsys-notification.txt"

@@ -2,7 +2,7 @@
 # Screens of the built Dhamma.Gift APK on an Android emulator (workflow android-screens.yml), so a
 # change can be looked at on a real Android WebView before it reaches the owner or a store
 # (owner, 2026-09-29: "сними себе сам ... проверь, пришли скриншоты").
-# Usage: tools/emu-screens.sh <apk> <out-dir> [package] [screens|shortcuts|edgetoedge|tray|widget|icons|alarms|ownsound|notiftap|reader]
+# Usage: tools/emu-screens.sh <apk> <out-dir> [package] [screens|shortcuts|edgetoedge|tray|widget|icons|alarms|ownsound|notiftap|notifupdate|reader]
 set -u
 APK=$1; OUT=$2; PKG=${3:-gift.dhamma.mobile}
 REPO=$(cd "$(dirname "$0")/.." && pwd)
@@ -126,6 +126,7 @@ if [ "$PKG" = gift.dhamma.uposatha ] && [ "${4:-}" = alarms ]; then
 fi
 # A tap on a reminder in the shade, in every state the app can be in (tools/emu-notiftap.sh); the release apk.
 if [ "$PKG" = gift.dhamma.uposatha ] && [ "${4:-}" = notiftap ]; then exec bash "$REPO/tools/emu-notiftap.sh" "$OUT" "$PKG"; fi
+if [ "$PKG" = gift.dhamma.uposatha ] && [ "${4:-}" = notifupdate ]; then exec bash "$REPO/tools/emu-notiftap.sh" "$OUT" "$PKG" "$(dirname "$APK")"; fi
 # The reader's own sound deleted from the phone (f2a0c54): the gong rings instead of silence. As a person has it: a file picked in
 # Android's own picker, a reminder heard with it, the file deleted, a reminder heard again - on both sound sources, and one set
 # before the file was deleted, with the app closed. What sounds is told by how long the system plays it: the picked file is 6 s,
